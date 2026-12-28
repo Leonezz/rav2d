@@ -2,6 +2,7 @@
 
 use super::{Block, BlockMap, FilterMode, Prediction};
 use crate::decode::{self, CWP_EQUAL, CWP_WEIGHTING_FACTOR, emulated_axis};
+use crate::headers::{NUM_REF_FRAMES, REFS_PER_FRAME};
 use crate::mc;
 use crate::pixel::{BitDepth, BitDepth8, BitDepth16, Pixel};
 
@@ -26,8 +27,9 @@ pub enum CompoundBlend {
     ImplicitMask {
         weight: u8,
     },
-    /// Luma difference mask (§7.13.3.28), weight in sixty-fourths.
-    /// Both predictors determine the mask, even when one weight is zero.
+    /// Luma-derived difference mask (§§7.13.3.28, 7.13.3.30), weight in
+    /// sixty-fourths. Both luma inputs determine the mask even at 0/64.
+    /// A zero-weight chroma input is read but does not affect the result.
     /// Both inputs report the same inversion flag (mask_type).
     DifferenceMask {
         weight: u8,
@@ -54,7 +56,40 @@ enum BlendPlan {
     EqualAverage,
     ImplicitMask { first: u8 },
     Cwp { first: i8, inherited: bool },
-    DifferenceMask { inverted: bool },
+    DifferenceMask { inverted: bool, plane: MaskPlane },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskPlane {
+    Luma,
+    Cb444,
+    Cr444,
+    Cb422,
+    Cr422,
+    Cb420,
+    Cr420,
+}
+
+impl BlendPlan {
+    // A chroma sample consumes 1, 2 or 4 distinct luma masks (§7.13.3.30).
+    fn mask_size(self) -> [u32; 2] {
+        use MaskPlane::*;
+        match self {
+            Self::DifferenceMask { plane, .. } => match plane {
+                Luma => [0, 0],
+                Cb444 | Cr444 => [1, 1],
+                Cb422 | Cr422 => [2, 1],
+                Cb420 | Cr420 => [2, 2],
+            },
+            _ => [0, 0],
+        }
+    }
+
+    fn mask_points(self, at: [u16; 2]) -> impl ExactSizeIterator<Item = (u32, u32)> {
+        let [x, y] = at.map(u32::from);
+        let [w, h] = self.mask_size();
+        (0..w * h).map(move |i| (x * w + i % w, y * h + i / w))
+    }
 }
 
 /// Scaled translation (§7.13.3.17). Sizes of pictures are unpadded luma
@@ -78,13 +113,18 @@ pub struct SamplePlan {
     bit_depth: u8,
     leg: Option<u8>,
     blend: BlendPlan,
+    // AV2 frame_width_bits_minus_1 and frame_height_bits_minus_1 are four-bit fields.
+    at: [u16; 2],
+    source: u8,
     origin: [i32; 2],
     phase: [u8; 2],
-    extent: [usize; 2],
+    extent: [u32; 2],
     scaled: Option<ScaledGrid>,
     filter: Option<FilterMode>,
     taps: [Option<[i8; 8]>; 2],
 }
+
+const _: () = assert!(NUM_REF_FRAMES * REFS_PER_FRAME <= u8::MAX as usize + 1);
 
 impl SamplePlan {
     /// Maximum luma leaf side with an unsplit fractional MC unit.
@@ -93,6 +133,7 @@ impl SamplePlan {
     pub(super) fn new(
         map: &BlockMap,
         block: &Block,
+        plane: usize,
         point: [u32; 2],
         sub: [i32; 2],
         leg: Option<u8>,
@@ -130,7 +171,7 @@ impl SamplePlan {
                 let q = grid.start_1024[i].checked_add(svc.step * offset as i32)?;
                 origin[i] = q >> 10;
                 phase[i] = ((q >> 6) & 15) as u8;
-                extent[i] = decode::ref_axis_extent(size, sub[i]) as usize;
+                extent[i] = decode::ref_axis_extent(size, sub[i]) as u32;
             }
             Some(grid)
         } else {
@@ -141,7 +182,7 @@ impl SamplePlan {
                 let (start, frac) = decode::unscaled_axis(point[i] as i32, delta[i], sub[i]);
                 origin[i] = start;
                 phase[i] = frac as u8;
-                extent[i] = (4 * [width, height][i]) >> sub[i];
+                extent[i] = u32::try_from((4 * [width, height][i]) >> sub[i]).ok()?;
             }
             None
         };
@@ -166,6 +207,16 @@ impl SamplePlan {
         let blend = match (block.prediction, block.blend_parameter) {
             (Prediction::Masked, sign @ (0 | 1)) => BlendPlan::DifferenceMask {
                 inverted: sign != 0,
+                plane: match (plane, sub) {
+                    (0, [0, 0]) => MaskPlane::Luma,
+                    (1, [0, 0]) => MaskPlane::Cb444,
+                    (2, [0, 0]) => MaskPlane::Cr444,
+                    (1, [1, 0]) => MaskPlane::Cb422,
+                    (2, [1, 0]) => MaskPlane::Cr422,
+                    (1, [1, 1]) => MaskPlane::Cb420,
+                    (2, [1, 1]) => MaskPlane::Cr420,
+                    _ => return None,
+                },
             },
             (Prediction::Inter, CWP_EQUAL) => BlendPlan::EqualAverage,
             (Prediction::Inter, first)
@@ -183,6 +234,13 @@ impl SamplePlan {
             scaled,
             leg,
             blend,
+            at: [u16::try_from(point[0]).ok()?, u16::try_from(point[1]).ok()?],
+            // Bind each luma leg to both the local selection and its DPB
+            // slot without increasing the size of a prepared input.
+            source: u8::try_from(
+                usize::from(reference.slot) * REFS_PER_FRAME + usize::from(reference.ref_idx),
+            )
+            .ok()?,
             origin,
             phase,
             extent,
@@ -206,6 +264,14 @@ impl SamplePlan {
     /// Reference order (0 or 1), None for a single prediction.
     pub fn ref_list(&self) -> Option<u8> {
         self.leg
+    }
+
+    /// Extra coded luma positions for a chroma difference mask, in row-major
+    /// order. Empty for all other plans. For each point, prepare both luma
+    /// inputs from the same map using [super::BlockMap::compound_at]. If a
+    /// point lies outside the coded picture the mask cannot be verified.
+    pub fn mask_luma_points(&self) -> impl ExactSizeIterator<Item = (u32, u32)> + use<> {
+        self.blend.mask_points(self.at)
     }
 
     pub(super) fn apply_implicit_mask(&mut self, other: &mut Self) {
@@ -239,7 +305,7 @@ impl SamplePlan {
     /// Coded reference plane extent used for edge extension, including
     /// padding to the decoder's 8-aligned luma grid.
     pub fn reference_extent(&self) -> [u32; 2] {
-        self.extent.map(|v| v as u32)
+        self.extent
     }
 
     /// Number of calls to the reader on success, including zero weights.
@@ -305,8 +371,8 @@ impl SamplePlan {
             let y = self.origin[1] + j as i32 - vertical.before();
             for (i, &wx) in horizontal.weights().iter().enumerate() {
                 let x = self.origin[0] + i as i32 - horizontal.before();
-                let u = emulated_axis(x, self.extent[0]) as u32;
-                let v = emulated_axis(y, self.extent[1]) as u32;
+                let u = emulated_axis(x, self.extent[0] as usize) as u32;
+                let v = emulated_axis(y, self.extent[1] as usize) as u32;
                 let value = read(SampleTap {
                     at: (u, v),
                     extended_from: ((u as i32, v as i32) != (x, y)).then_some((x, y)),
@@ -465,8 +531,9 @@ impl SamplePlan {
             ),
         }
         Some(PreparedSample {
-            interpolated: i32::from(tmp[0]) + mc::prep_bias(bd),
-            fractional_bits: mc::intermediate_bits(bd) as u8,
+            raw: tmp[0],
+            at: self.at,
+            source: self.source,
             bit_depth: self.bit_depth,
             leg,
             blend: self.blend,
@@ -477,8 +544,9 @@ impl SamplePlan {
 /// One high-precision input of a compound prediction (§7.13.3.14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparedSample {
-    interpolated: i32,
-    fractional_bits: u8,
+    raw: i16,
+    at: [u16; 2],
+    source: u8,
     bit_depth: u8,
     leg: u8,
     blend: BlendPlan,
@@ -488,32 +556,64 @@ impl PreparedSample {
     /// Signed prediction before final rounding and clipping, with the
     /// decoder's internal storage bias removed.
     pub fn interpolated(self) -> i32 {
-        self.interpolated
+        i32::from(self.raw)
+            + if self.bit_depth == 8 {
+                mc::prep_bias(BitDepth8)
+            } else {
+                mc::prep_bias(BitDepth16::new(10))
+            }
     }
 
     pub fn fractional_bits(self) -> u8 {
-        self.fractional_bits
+        if self.bit_depth == 8 {
+            mc::intermediate_bits(BitDepth8) as u8
+        } else {
+            mc::intermediate_bits(BitDepth16::new(10)) as u8
+        }
     }
 
     /// Supply both prepared inputs of the same sample in reference order.
+    /// Returns None when [SamplePlan::mask_luma_points] is nonempty.
     pub fn combine(self, other: Self) -> Option<CompoundSample> {
-        if (self.leg, other.leg) != (0, 1)
-            || self.bit_depth != other.bit_depth
-            || self.blend != other.blend
-        {
+        self.combine_checked(other, &[])
+    }
+
+    /// Apply the chroma difference mask derived from exactly the luma pairs
+    /// in [SamplePlan::mask_luma_points] order. Use one map and its original
+    /// references for all inputs. Both luma legs are needed even at 0/64.
+    pub fn combine_with_luma(self, other: Self, luma: &[[Self; 2]]) -> Option<CompoundSample> {
+        if luma.is_empty() {
+            return None;
+        }
+        self.combine_checked(other, luma)
+    }
+
+    fn paired(self, other: Self) -> bool {
+        (self.leg, other.leg) == (0, 1)
+            && self.bit_depth == other.bit_depth
+            && self.at == other.at
+            && self.blend == other.blend
+    }
+
+    fn combine_checked(self, other: Self, luma: &[[Self; 2]]) -> Option<CompoundSample> {
+        if !self.paired(other) || self.blend.mask_points(self.at).len() != luma.len() {
             return None;
         }
         match self.bit_depth {
-            8 => self.combine_with(BitDepth8, other),
-            10 => self.combine_with(BitDepth16::new(10), other),
+            8 => self.combine_with(BitDepth8, other, luma),
+            10 => self.combine_with(BitDepth16::new(10), other, luma),
             _ => None,
         }
     }
 
-    fn combine_with<BD: BitDepth>(self, bd: BD, other: Self) -> Option<CompoundSample> {
-        let mut dst = [BD::Pixel::default()];
-        let raw = |p: Self| i16::try_from(p.interpolated - mc::prep_bias(bd)).ok();
-        let (a, b) = ([raw(self)?], [raw(other)?]);
+    fn combine_with<BD: BitDepth>(
+        self,
+        bd: BD,
+        other: Self,
+        luma: &[[Self; 2]],
+    ) -> Option<CompoundSample> {
+        let mut dst = [BD::Pixel::default(); 4];
+        let (a, b) = ([self.raw], [other.raw]);
         let inputs = match self.blend {
             BlendPlan::ImplicitMask { first } => {
                 mc::mask_fn(bd, &mut dst, 1, &a, &b, 1, 1, &[first * 32]);
@@ -527,25 +627,49 @@ impl PreparedSample {
                 mc::avg(bd, &mut dst, 1, &a, &b, 1, 1);
                 [CompoundBlend::EqualAverage; 2]
             }
-            BlendPlan::DifferenceMask { inverted } => {
-                // Match the luma MC input order. Ask for the individual
-                // mask before any chroma subsampling, even on 4:2:0.
-                let (x, y) = if inverted { (&b, &a) } else { (&a, &b) };
+            BlendPlan::DifferenceMask { inverted, .. } => {
+                let mut p = [self.raw; 4];
+                let mut q = [other.raw; 4];
+                for (i, (at, &[x, y])) in self.blend.mask_points(self.at).zip(luma).enumerate() {
+                    if !x.paired(y)
+                        || x.bit_depth != self.bit_depth
+                        || [x.source, y.source] != [self.source, other.source]
+                        || x.at.map(u32::from) != [at.0, at.1]
+                        || x.blend
+                            != (BlendPlan::DifferenceMask {
+                                inverted,
+                                plane: MaskPlane::Luma,
+                            })
+                    {
+                        return None;
+                    }
+                    p[i] = x.raw;
+                    q[i] = y.raw;
+                }
+                // Reproduce the luma MC operand order and the decoder's
+                // sign-aware mask subsampling. Rounding before inversion
+                // would differ on ties. For luma retain the individual mask.
+                let (x, y) = if inverted { (&q, &p) } else { (&p, &q) };
+                let [w, h] = self.blend.mask_size().map(|n| n.max(1) as usize);
                 let mut mask = [0];
                 mc::w_mask(
                     bd,
                     &mut dst,
-                    1,
+                    w,
                     x,
                     y,
-                    1,
-                    1,
+                    w,
+                    h,
                     &mut mask,
                     1,
                     i32::from(inverted),
-                    false,
-                    false,
+                    w == 2,
+                    h == 2,
                 );
+                if !luma.is_empty() {
+                    let (x, y) = if inverted { (&b, &a) } else { (&a, &b) };
+                    mc::mask_fn(bd, &mut dst, 1, x, y, 1, 1, &mask);
+                }
                 let first = if inverted { 64 - mask[0] } else { mask[0] };
                 [first, 64 - first].map(|weight| CompoundBlend::DifferenceMask { weight, inverted })
             }
@@ -588,8 +712,14 @@ fn signed_cwp_extrapolates_before_clipping() {
         let sample = |leg, weight, value: i32| PreparedSample {
             bit_depth,
             leg,
-            interpolated: value << 4,
-            fractional_bits: 4,
+            at: [0; 2],
+            source: leg,
+            raw: ((value << 4)
+                - if bit_depth == 8 {
+                    0
+                } else {
+                    mc::prep_bias(BitDepth16::new(10))
+                }) as i16,
             blend: BlendPlan::Cwp {
                 first: weight,
                 inherited: false,
@@ -618,7 +748,12 @@ fn saturated_difference_mask_still_reads_both_predictors() {
                     bit_depth,
                     scaled: None,
                     leg: Some(leg),
-                    blend: BlendPlan::DifferenceMask { inverted },
+                    blend: BlendPlan::DifferenceMask {
+                        inverted,
+                        plane: MaskPlane::Luma,
+                    },
+                    at: [0; 2],
+                    source: leg,
                     origin: [3, 0],
                     phase: [8, 0],
                     extent: [8, 8],
@@ -647,16 +782,35 @@ fn saturated_difference_mask_still_reads_both_predictors() {
         let [c, d] = pair(true);
         assert!(a.interpolated() > i32::from(max) << 4 && b.interpolated() < 0);
         assert_eq!(a.combine(d), None);
-        for (sample, inverted, first, value) in
-            [(a.combine(b), false, 64, max), (c.combine(d), true, 0, 0)]
-        {
-            let sample = sample.unwrap();
+        for ([x, y], inverted, first, value) in [([a, b], false, 64, max), ([c, d], true, 0, 0)] {
+            let sample = x.combine(y).unwrap();
             assert_eq!(sample.value, value);
             assert_eq!(
                 sample.inputs,
                 [first, 64 - first]
                     .map(|weight| CompoundBlend::DifferenceMask { weight, inverted })
             );
+            for plane in [MaskPlane::Cb444, MaskPlane::Cr422, MaskPlane::Cb420] {
+                let blend = BlendPlan::DifferenceMask { inverted, plane };
+                let luma: Vec<_> = blend
+                    .mask_points([0; 2])
+                    .map(|(u, v)| {
+                        [x, y].map(|s| PreparedSample {
+                            at: [u as u16, v as u16],
+                            ..s
+                        })
+                    })
+                    .collect();
+                let [u, v] = [x, y].map(|s| PreparedSample { blend, ..s });
+                assert_eq!(u.combine(v), None);
+                assert_eq!(u.combine_with_luma(v, &luma), Some(sample));
+                assert_eq!(u.combine_with_luma(v, &luma[1..]), None);
+                assert_eq!(u.combine_with_luma(v, &[[u, v]]), None);
+                assert_eq!(
+                    u.combine_with_luma(PreparedSample { source: 2, ..v }, &luma),
+                    None
+                );
+            }
         }
     }
 }
@@ -666,6 +820,8 @@ fn scaled_bilinear_loads_the_full_window_including_zero_phase() {
     for (phase, expected) in [([0, 0], 100), ([0, 12], 700), ([4, 0], 125), ([4, 12], 725)] {
         let plan = SamplePlan {
             bit_depth: 10,
+            at: [0; 2],
+            source: 0,
             scaled: Some(ScaledGrid {
                 current_size: [64, 56],
                 reference_size: [43, 37],
@@ -723,6 +879,8 @@ fn bilinear_reads_only_two_positions_per_fractional_axis() {
     ] {
         let plan = SamplePlan {
             bit_depth: 10,
+            at: [0; 2],
+            source: 0,
             scaled: None,
             leg: None,
             blend: BlendPlan::EqualAverage,

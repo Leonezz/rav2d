@@ -12957,20 +12957,21 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     } else {
                         mc_w_avg(bd, dst, uv_stride, &tmp0[0], &tmp1[0], cw, ch, cwp_idx);
                     }
-                    // Cr reuses the Cb decision. Both went through the
-                    // same unrefined MC branch.
-                    #[cfg(feature = "block-map")]
-                    if trace_compound
-                        && let Some((capture, _)) = &mut recon.capture
-                        && pl == 2
-                        && has_luma
-                        && refp
-                            .iter()
-                            .all(|p| p.data[1].is_some() && p.data[2].is_some())
-                    {
-                        capture.translation_chroma(chroma_bacp);
-                    }
                 }
+            }
+            // Both chroma planes took the same unrefined MC branch. A
+            // difference mask comes from luma, never the implicit UV mask.
+            #[cfg(feature = "block-map")]
+            if (trace_compound
+                || (trace_translation && comp_type == crate::levels::CompInterType::Seg as u8))
+                && let Some((capture, _)) = &mut recon.capture
+                && pl == 2
+                && has_luma
+                && refp
+                    .iter()
+                    .all(|p| p.data[1].is_some() && p.data[2].is_some())
+            {
+                capture.translation_chroma(trace_compound && chroma_bacp);
             }
             let _ = opfl_bacp_chroma;
         }

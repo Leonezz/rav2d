@@ -787,7 +787,7 @@ fn scaled_compound_preserves_each_grid_and_the_joint_rounding() {
 }
 
 #[test]
-fn luma_difference_mask_uses_both_unrounded_inputs() {
+fn difference_mask_uses_both_unrounded_luma_inputs_on_every_plane() {
     // AVM 1.0.0. Same integer texture and encoder settings as
     // scaled_compound_preserves_each_grid_and_the_joint_rounding, with
     // amplitudes [-4,-2,-1,1,4], --enable-cwp=0 --enable-diff-wtd-comp=1
@@ -826,9 +826,7 @@ fn luma_difference_mask_uses_both_unrounded_inputs() {
                 assert_eq!(block.prediction, Prediction::Masked);
                 assert_eq!(block.references.map(|r| r.unwrap().slot), slots);
                 assert_eq!(map.sample_at(0, x, y), None);
-                for plane in [1, 2] {
-                    assert_eq!(map.compound_at(plane, x / 2, y / 2), None);
-                }
+                assert_eq!(plans[0].mask_luma_points().len(), 0);
                 let [a, b] = [0, 1].map(|i| {
                     let plan = plans[i];
                     assert_eq!(plan.ref_list(), Some(i as u8));
@@ -859,6 +857,65 @@ fn luma_difference_mask_uses_both_unrounded_inputs() {
                     picture.plane_row_u16(0, y as usize).unwrap()[x as usize],
                     expected
                 );
+            }
+            // AVM 1.0.0, §7.13.3.30. Apply mask_type before averaging.
+            // On the inverted samples the opposite order gives 552 and 619.
+            let chroma = if inverted {
+                [
+                    (1, 5, [25, 25, 26, 26], 26, [9680, 8291], 553),
+                    (2, 0, [25, 25, 26, 26], 26, [10784, 9342], 620),
+                ]
+            } else {
+                [
+                    (1, 5, [41, 41, 41, 40], 41, [10267, 7198], 573),
+                    (2, 0, [41, 40, 40, 39], 40, [10749, 7009], 584),
+                ]
+            };
+            let prepare = |plane: usize, plans: [SamplePlan; 2]| {
+                [0, 1].map(|leg| {
+                    let source = &refs[usize::from(slots[leg])];
+                    plans[leg]
+                        .prepare(|tap| {
+                            source
+                                .plane_row_u16(plane, tap.at.1 as usize)?
+                                .get(tap.at.0 as usize)
+                                .copied()
+                        })
+                        .unwrap()
+                })
+            };
+            for (plane, x, weights, first, raw, expected) in chroma {
+                let (leaf, plans) = map.compound_at(plane, x, 0).unwrap();
+                let [a, b] = prepare(plane, plans);
+                assert_eq!([a.interpolated(), b.interpolated()], raw);
+                assert_eq!(a.combine(b), None);
+                let points = [(2 * x, 0), (2 * x + 1, 0), (2 * x, 1), (2 * x + 1, 1)];
+                assert!(plans.iter().all(|p| p.mask_luma_points().eq(points)));
+                let mut luma = points.map(|(x, y)| {
+                    let (owner, plans) = map.compound_at(0, x, y).unwrap();
+                    assert_eq!(owner, leaf);
+                    prepare(0, plans)
+                });
+                for ([u, v], weight) in luma.into_iter().zip(weights) {
+                    assert_eq!(
+                        u.combine(v).unwrap().inputs[0],
+                        CompoundBlend::DifferenceMask { weight, inverted }
+                    );
+                }
+                let result = a.combine_with_luma(b, &luma).unwrap();
+                assert_eq!(
+                    result.inputs,
+                    [first, 64 - first]
+                        .map(|weight| CompoundBlend::DifferenceMask { weight, inverted })
+                );
+                assert_eq!(result.value, expected);
+                assert_eq!(
+                    picture.plane_row_u16(plane, 0).unwrap()[x as usize],
+                    expected
+                );
+                assert_eq!(a.combine_with_luma(b, &luma[..3]), None);
+                luma.swap(1, 2);
+                assert_eq!(a.combine_with_luma(b, &luma), None);
             }
             refs.push(picture);
         }

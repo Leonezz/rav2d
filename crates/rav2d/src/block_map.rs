@@ -199,10 +199,12 @@ impl BlockMap {
     }
 
     /// Two translations with averaging, signed CWP or a luma difference
-    /// mask (§§7.13.3.14, 7.13.3.28). Either reference can be scaled.
+    /// mask (§§7.13.3.14, 7.13.3.28–30). Either reference can be scaled.
     /// An implicit border mask requires two unscaled references. The same
     /// plane, filtering and residual checks as [Self::sample_at] apply.
     /// Prepare both inputs before combining, even for a zero weight.
+    /// For chroma, also prepare the luma pairs at the positions returned
+    /// by [SamplePlan::mask_luma_points] before applying a difference mask.
     /// Excludes wedge, refinement and split prediction units.
     pub fn compound_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, [SamplePlan; 2])> {
         let (block, mut first, masked) = self.input_at(plane, x, y, Some(0))?;
@@ -244,11 +246,12 @@ impl BlockMap {
         let masked = address & mask != 0;
         if (address & plain != 0) == masked
             || leg.is_some() != block.references[1].is_some()
-            || (block.prediction == Prediction::Masked && (plane != 0 || masked || leg.is_none()))
+            || (block.prediction == Prediction::Masked
+                && (address & PLAIN_LUMA == 0 || masked || leg.is_none()))
         {
             return None;
         }
-        let plan = SamplePlan::new(self, block, [x, y], [sx, sy], leg)?;
+        let plan = SamplePlan::new(self, block, plane, [x, y], [sx, sy], leg)?;
         Some((block, plan, masked))
     }
 
@@ -570,7 +573,7 @@ impl Block {
         };
         let difference = self.prediction == Masked
             && inter.comp_type == CompInterType::Seg as u8
-            && builder.translation == PLAIN_LUMA
+            && builder.translation & PLAIN_LUMA != 0
             && builder.sampling.unfiltered & 1 != 0
             && self.skip_txfm
             && self.references[1].is_some()
