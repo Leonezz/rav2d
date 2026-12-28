@@ -747,7 +747,7 @@ pub struct FhBru {
 }
 
 /// Reference availability and layer dependencies of a single frame before
-/// an adapter rewrites its reference map or represents a switch as inter.
+/// an adapter rewrites its reference map.
 /// The decoder still reads the coded order bits and expands them against
 /// its own committed frame headers (§5.18.2).
 #[derive(Clone, Copy, Debug)]
@@ -755,7 +755,8 @@ pub struct OrderHintContext {
     pub valid_slots: u16,
     pub temporal_layers: u8,
     pub embedded_layers: u8,
-    pub restricted_switch: bool,
+    /// Positions in the explicit list whose sources can supply only samples.
+    pub restricted_references: u8,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -770,6 +771,10 @@ pub struct FrameHeader {
     pub display_order_hint: i32,
     /// Previously available references can supply only their samples.
     pub restricted_prediction_switch: bool,
+    /// Mask of restricted list entries (§6.17.2), including past switches.
+    pub restricted_references: u8,
+    /// Sources that must not recurse into their own reference lists (§7.9.1).
+    pub switch_references: u8,
     pub tlayer_id: u8,
     pub mlayer_id: u8,
     pub xlayer_id: u8,
@@ -832,9 +837,32 @@ pub struct FrameHeader {
     pub film_grain: FhFilmGrain,
 }
 
+impl SequenceHeader {
+    /// §5.4.1 MLayerPresenceMap is the transitive closure of the declared
+    /// dependencies. A switch restricts its own layer and its dependents.
+    pub(crate) fn affected_by_switch(&self, layer: u8, switch: u8) -> bool {
+        if switch > layer
+            || layer > self.max_mlayer_id
+            || usize::from(layer) >= self.mlayer_dependencies.len()
+        {
+            return false;
+        }
+        if !self.mlayer_dependency_present {
+            return true;
+        }
+        let mut active = 1u8 << layer;
+        for id in (switch..=layer).rev() {
+            if active & (1 << id) != 0 {
+                active |= self.mlayer_dependencies[usize::from(id)];
+            }
+        }
+        active & (1 << switch) != 0
+    }
+}
+
 impl FrameHeader {
-    pub(crate) fn reference_order(&self, source: &FrameHeader) -> i32 {
-        if self.restricted_prediction_switch {
+    pub(crate) fn reference_order(&self, position: usize, source: &FrameHeader) -> i32 {
+        if self.restricted_references & (1 << position) != 0 {
             crate::env::RESTRICTED_OH
         } else {
             source.display_order_hint

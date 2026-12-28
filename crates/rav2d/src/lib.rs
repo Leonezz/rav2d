@@ -120,7 +120,7 @@ pub use decoder::{
 };
 pub use decoder::{get_frame_delay, version, version_api};
 pub use error::Rav2dError;
-pub use headers::{FrameHeader, OrderHintContext, PixelLayout, SequenceHeader};
+pub use headers::{FrameHeader, FrameType, OrderHintContext, PixelLayout, SequenceHeader};
 pub use log::Logger;
 pub use picture::{
     EventFlags, PICTURE_ALIGNMENT, PicAllocator, Picture, PictureAllocation, PictureParameters,

@@ -707,7 +707,7 @@ mod tests {
             valid_slots: 0b101,
             temporal_layers: 1,
             embedded_layers: 1,
-            restricted_switch: true,
+            restricted_references: 1,
         };
         let delimiter = || Data::wrap(vec![1, 0x08]);
         d.send_projected_frame(delimiter(), view).unwrap();

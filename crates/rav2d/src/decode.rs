@@ -83,7 +83,11 @@ pub fn compute_gdf_ref_dst_idx(frame_hdr: &FrameHeader, absrefdist: &[u8; 7]) ->
     }
     let mut max_dist = 0i32;
     for i in 0..imin(frame_hdr.n_ref_frames as i32, 2) as usize {
-        max_dist = imax(max_dist, absrefdist[i] as i32);
+        // §7.20: a restricted slot can still supply samples but has no
+        // usable distance. Do not replace it with a third reference.
+        if frame_hdr.restricted_references & (1 << i) == 0 {
+            max_dist = imax(max_dist, absrefdist[i] as i32);
+        }
     }
     const REF_DST_IDX_TBL: [i32; 12] = [5, 1, 2, 3, 3, 3, 4, 4, 4, 4, 4, 5];
     REF_DST_IDX_TBL[imin(max_dist, 11) as usize]
@@ -2147,7 +2151,7 @@ impl SbFrameInfo {
             force_integer_mv: frame_hdr.force_integer_mv != 0,
             max_bvp_drl_bits: frame_hdr.max_bvp_drl_bits,
             max_drl_bits: frame_hdr.max_drl_bits,
-            bawp: frame_hdr.bawp != 0,
+            bawp: frame_hdr.frame_type == crate::headers::FrameType::Inter && frame_hdr.bawp != 0,
             seq_bawp: seq_hdr.bawp,
             txfm_switchable: frame_hdr.txfm_mode == crate::headers::TxfmMode::Switchable,
             reduced_tx_part_set: seq_hdr.reduced_tx_part_set,
@@ -4644,7 +4648,7 @@ fn reconstruct_and_store(
                 let rpoc = fc.refp[i]
                     .frame_hdr
                     .as_ref()
-                    .map(|h| frame_hdr.reference_order(h))
+                    .map(|h| frame_hdr.reference_order(i, h))
                     .unwrap_or(0);
                 fc.refpoc[i] = rpoc;
                 let delta = crate::env::get_poc_diff(rpoc, poc);
@@ -4678,7 +4682,8 @@ fn reconstruct_and_store(
                 // §7.9.1 requires equal frame dimensions, even when two
                 // different sizes round up to the same motion grid.
                 if fc.refp[i].frame_hdr.as_ref().is_some_and(|source| {
-                    source.is_inter_or_switch()
+                    fc.refpoc[i] != crate::env::RESTRICTED_OH
+                        && source.is_inter_or_switch()
                         && source.width == frame_hdr.width
                         && source.height == frame_hdr.height
                 }) {
@@ -4809,6 +4814,7 @@ fn reconstruct_and_store(
     let refresh = frame_hdr.refresh_frame_flags;
     for i in 0..crate::headers::NUM_REF_FRAMES {
         if refresh & (1 << i) != 0 {
+            c.refs[i].restricted = false;
             c.refs[i].p.pic = Some(shared.clone());
             c.refs[i].p.frame_hdr = Some(frame_hdr.clone());
             c.refs[i].p.showable = frame_hdr.show_immediate == 0;
@@ -4829,6 +4835,12 @@ fn reconstruct_and_store(
             };
             c.refs[i].ccsomap = cur_ccsomap_arc.clone();
             c.refs[i].refpoc = fc.refpoc;
+        } else if frame_hdr.restricted_prediction_switch
+            && c.refs[i].p.frame_hdr.as_ref().is_some_and(|source| {
+                seq_hdr.affected_by_switch(source.mlayer_id, frame_hdr.mlayer_id)
+            })
+        {
+            c.refs[i].restricted = true;
         }
     }
 
@@ -20118,6 +20130,13 @@ mod tests {
         fh.n_ref_frames = 7;
         let absrefdist = [3, 5, 2, 1, 1, 1, 1];
         assert_eq!(compute_gdf_ref_dst_idx(&fh, &absrefdist), 3);
+        // A surviving long-term slot after RAS may occur in either position.
+        fh.restricted_references = 2;
+        assert_eq!(compute_gdf_ref_dst_idx(&fh, &[1, 127, 10, 0, 0, 0, 0]), 1);
+        fh.restricted_references = 1;
+        assert_eq!(compute_gdf_ref_dst_idx(&fh, &[127, 2, 10, 0, 0, 0, 0]), 2);
+        fh.restricted_references = 3;
+        assert_eq!(compute_gdf_ref_dst_idx(&fh, &[127, 127, 1, 0, 0, 0, 0]), 5);
     }
 
     #[test]

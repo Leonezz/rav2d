@@ -455,6 +455,8 @@ impl DecoderContext {
 
 #[derive(Default)]
 pub struct RefState {
+    /// A restricted switch may invalidate order information while keeping pixels.
+    pub restricted: bool,
     pub p: ThreadPicture,
     pub segmap: Option<Vec<u8>>,
     pub refmvs: Option<Vec<refmvs::TemporalBlock>>,

@@ -3103,22 +3103,63 @@ fn bit_exact_segment_inheritance_prediction_and_lossless_cdef() {
             "638b5d6e13fcb31062c95b5fd2b9aa26",
         ),
     ] {
-        for threads in [1, 4] {
-            let frames = decode_threaded_output(&data(name), threads, false, false);
-            assert_eq!(frames.len(), count, "{name} with {threads} threads");
-            let mut output = Md5::new();
-            for f in frames {
-                assert_eq!(
-                    (f.w, f.h, f.bpc, f.layout),
-                    (side, side, 8, layout),
-                    "{name}"
-                );
-                for plane in &f.planes {
-                    output.update(plane);
-                }
+        check_square_display(name, side, layout, count, md5);
+    }
+}
+
+// AVM v1.0.0, 8-bit I420 moving gradients and patterns, --enable-sframe=1,
+// distance 2 (QP 116) or 4 (QP 96, lag 10). Repeat the original sequence
+// header before each RAS where missing. Stock avmdec gives identical
+// display bytes before and after the insertion. The last stream exercises
+// projection from frames which themselves referenced restricted slots.
+#[test]
+fn bit_exact_switch_and_ras_reference_history() {
+    for (name, side, count, md5) in [
+        (
+            "switch-explicit.obu",
+            64,
+            6,
+            "d5ef62af0a09adc4d67abce564b69fd1",
+        ),
+        (
+            "ras-restricted.obu",
+            64,
+            6,
+            "abf38d5403ac92702802634cddf997ef",
+        ),
+        (
+            "ras-unrestricted.obu",
+            64,
+            6,
+            "7e3466b4ee1378435a3e6e300b3298cc",
+        ),
+        (
+            "ras-reordered.obu",
+            48,
+            11,
+            "00b9ed05d6b025caebbe671ccf1a50da",
+        ),
+    ] {
+        check_square_display(name, side, 1, count, md5);
+    }
+}
+
+fn check_square_display(name: &str, side: i32, layout: i32, count: usize, md5: &str) {
+    for threads in [1, 4] {
+        let frames = decode_threaded_output(&data(name), threads, false, false);
+        assert_eq!(frames.len(), count, "{name} with {threads} threads");
+        let mut output = Md5::new();
+        for f in frames {
+            assert_eq!(
+                (f.w, f.h, f.bpc, f.layout),
+                (side, side, 8, layout),
+                "{name}"
+            );
+            for plane in &f.planes {
+                output.update(plane);
             }
-            assert_eq!(output.finish(), md5, "{name} with {threads} threads");
         }
+        assert_eq!(output.finish(), md5, "{name} with {threads} threads");
     }
 }
 

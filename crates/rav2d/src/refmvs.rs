@@ -1404,7 +1404,18 @@ pub fn add_spatial_candidate(
                 } else {
                     (unsafe { b.r#ref.r[n] }) as usize
                 };
-                if rf.ref_sign[ref0 as usize] == rf.ref_sign[src_ref] {
+                // §5.18.2 reverses the signed distance for RESTRICTED_OH.
+                // §7.12.2.16 requires strictly matching sides, excluding
+                // coincident references even when their sign flags agree.
+                let side = |i: usize| {
+                    let dist = rf.pocdiff[i].signum();
+                    if frm_hdr.restricted_references & (1 << i) != 0 {
+                        -dist
+                    } else {
+                        dist
+                    }
+                };
+                if side(ref0 as usize) * side(src_ref) > 0 {
                     let (cand_mv_in, den) = if unsafe { b.r#ref.r[0] } == TIP_FRAME as i8 {
                         let mut tmv = rp_proj[off_8x8].mv;
                         unsafe {
@@ -3061,6 +3072,9 @@ pub fn init_frame(
         rf.pocdiff[i] = iclip(get_poc_diff(poc, ref_poc[i]), -31, 31) as i8;
         rf.abspocdiff[i] = rf.pocdiff[i].unsigned_abs();
         for (n, &hint) in saved(i).iter().enumerate() {
+            if hint == crate::env::RESTRICTED_OH || ref_poc[i] == crate::env::RESTRICTED_OH {
+                continue;
+            }
             ref2ref[i][n] = get_poc_diff(ref_poc[i], hint) as i8;
             if ref2ref[i][n] > 0 {
                 have_ref_sign[i][0] = 1;
@@ -3069,6 +3083,10 @@ pub fn init_frame(
                 have_ref_sign[i][1] = 1;
             }
             ref2cur[i][n] = get_poc_diff(poc, hint) as i8;
+            // A SWITCH_FRAME is a vertex but never has outgoing edges.
+            if frm_hdr.switch_references & (1 << i) != 0 {
+                continue;
+            }
             let mut m = 0;
             while m < n_refs {
                 if hint == ref_poc[m] && !overlay[m] {
@@ -3081,7 +3099,8 @@ pub fn init_frame(
     }
 
     rf.high_priority_tmvp_mask = 0;
-    if seq_hdr.drl_reorder != 2 && frm_hdr.has_bothside_refs == 0 {
+    if frm_hdr.use_ref_frame_mvs != 0 && seq_hdr.drl_reorder != 2 && frm_hdr.has_bothside_refs == 0
+    {
         for i in 0..frm_hdr.n_ref_frames as usize {
             if rf.abspocdiff[i] <= 2 {
                 rf.high_priority_tmvp_mask |= 2 << i;
@@ -3149,6 +3168,9 @@ pub fn init_frame(
         let mut rev_topo_order = [-1i8; 7];
         let mut topo_cnt = 0i32;
         for n in 0..n_refs {
+            if ref_poc[n] == crate::env::RESTRICTED_OH {
+                continue;
+            }
             topo_cnt = topo_insert(
                 topo_cnt,
                 n,
@@ -3321,10 +3343,12 @@ pub fn init_frame(
             } else {
                 0
             };
-            while n_idx > 0 {
+            // §7.9.1 visits MotionFieldStackCount-1 down to 1 in
+            // this final pass. The earliest vertex is not a fallback.
+            while n_idx > 1 {
                 n_idx -= 1;
                 let r = topo_order[n_idx] as usize;
-                let dir = (rf.pocdiff[r] >= 0) as usize;
+                let dir = (rf.pocdiff[r] > 0) as usize;
                 if ref_done[r][dir] == 0 {
                     let nm = rf.n_mfmvs as usize;
                     rf.mfmv[nm] = MfmvRef {
@@ -3362,7 +3386,14 @@ pub fn init_frame(
                 rf.mfmv_ref2cur[n] = diff1 as i8;
                 for m in 0..7 {
                     let rrpoc = ref_ref_poc[source][m];
-                    let diff2 = get_poc_diff(rpoc, rrpoc);
+                    // AV2 §7.9.3: a saved vector into a restricted reference
+                    // still occupies its projection cell with zero offset.
+                    // It does not establish a startRefMap trajectory.
+                    let diff2 = if rrpoc == crate::env::RESTRICTED_OH {
+                        0
+                    } else {
+                        get_poc_diff(rpoc, rrpoc)
+                    };
                     rf.mfmv_ref2ref[n][m] = if diff2.abs() <= MAX_FRAME_DISTANCE {
                         diff2 as i8
                     } else {
@@ -3372,7 +3403,9 @@ pub fn init_frame(
                     // padding outside the current reference list.
                     rf.mfmv_ref2idx[n][m] = ref_poc[..n_refs]
                         .iter()
-                        .position(|&hint| rrpoc != rpoc && hint == rrpoc)
+                        .position(|&hint| {
+                            rrpoc != crate::env::RESTRICTED_OH && rrpoc != rpoc && hint == rrpoc
+                        })
                         .map_or(-1, |i| i as i8);
                     let d1 = rf.mfmv_ref2cur[n] as i32;
                     let d2 = rf.mfmv_ref2ref[n][m] as i32;
@@ -4951,6 +4984,85 @@ mod tests {
             assert_eq!(rf.mfmv[0].r#ref, expected);
             assert_eq!(rf.mfmv_mask, 1 << expected);
         }
+    }
+
+    #[test]
+    fn restricted_sources_do_not_establish_a_projection_pair() {
+        use crate::headers::{FrameHeader, SequenceHeader};
+        let mut rf = make_default_frame();
+        let seq = SequenceHeader {
+            order_hint_n_bits: 4,
+            ..Default::default()
+        };
+        let mut hdr = FrameHeader::default();
+        hdr.width = 256;
+        hdr.height = 128;
+        hdr.display_order_hint = 5;
+        hdr.n_ref_frames = 2;
+        hdr.tmvp_sample_step = 1;
+        hdr.use_ref_frame_mvs = 1;
+        hdr.motion_field_order[..2].copy_from_slice(&[0, 1]);
+        let mut rp_ref: [Option<Vec<TemporalBlock>>; 7] = Default::default();
+        rp_ref[0] = Some(vec![TemporalBlock::default()]);
+        let mut saved = [[0; 7]; 7];
+        saved[0][0] = crate::env::RESTRICTED_OH;
+        for (other, projected) in [(crate::env::RESTRICTED_OH, false), (6, true)] {
+            init_frame(
+                &mut rf,
+                &seq,
+                &hdr,
+                &[3, other, 0, 0, 0, 0, 0],
+                &saved,
+                &[1, 0, 0, 0, 0, 0, 0],
+                &rp_ref,
+                false,
+                false,
+            );
+            assert_eq!(rf.n_mfmvs != 0, projected);
+            assert_eq!(rf.use_ref_frame_mvs != 0, projected);
+            if projected {
+                assert_eq!(rf.mfmv_ref2ref[0][0], 0);
+                assert_eq!(rf.mfmv_ref2sf[0][0], [0; 2]);
+                assert_eq!(rf.mfmv_ref2idx[0][0], -1);
+            }
+        }
+    }
+
+    #[test]
+    fn topological_vertex_zero_is_not_a_fallback_projection() {
+        use crate::headers::{FrameHeader, SequenceHeader};
+        let mut rf = make_default_frame();
+        let seq = SequenceHeader {
+            order_hint_n_bits: 4,
+            ..Default::default()
+        };
+        let mut hdr = FrameHeader::default();
+        hdr.width = 256;
+        hdr.height = 128;
+        hdr.display_order_hint = 5;
+        hdr.n_ref_frames = 2;
+        hdr.tmvp_sample_step = 1;
+        hdr.use_ref_frame_mvs = 1;
+        hdr.motion_field_order[..2].copy_from_slice(&[1, 0]);
+        let mut grids: [Option<Vec<TemporalBlock>>; 7] = Default::default();
+        grids[0] = Some(vec![TemporalBlock::default()]);
+        grids[1] = Some(vec![TemporalBlock::default()]);
+        // Only the past source has an edge. §7.9.1 stops the final walk
+        // before vertex 0, even with projection budget left.
+        let mut saved = [[0; 7]; 7];
+        saved[1][0] = 8;
+        init_frame(
+            &mut rf,
+            &seq,
+            &hdr,
+            &[8, 4, 0, 0, 0, 0, 0],
+            &saved,
+            &[0, 1, 0, 0, 0, 0, 0],
+            &grids,
+            false,
+            false,
+        );
+        assert_eq!(rf.mfmv_mask, 1 << 1);
     }
 
     #[test]
