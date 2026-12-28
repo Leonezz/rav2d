@@ -9505,6 +9505,21 @@ fn decode_b<BD: crate::pixel::BitDepth>(
     Ok(b)
 }
 
+// AV2 §5.20.7.23. A lossy chroma transform can cover two 64x64
+// luma chunks in each subsampled direction, independently. The returned
+// block size is in luma coordinates, including for a 4:2:2 128x64 block.
+fn chroma_chunk_size(bs: BlockSize, fi: &SbFrameInfo, lossless: bool) -> BlockSize {
+    let dim = BLOCK_DIMENSIONS[bs as usize];
+    let double_w = !lossless && fi.ss_hor != 0 && dim[0] > 16;
+    let double_h = !lossless && fi.ss_ver != 0 && dim[1] > 16;
+    match (double_w, double_h) {
+        (true, true) => BlockSize::Bs128x128,
+        (true, false) => BlockSize::Bs128x64,
+        (false, true) => BlockSize::Bs64x128,
+        (false, false) => BlockSize::Bs64x64,
+    }
+}
+
 /// Intra reconstruction entry point mirroring `dav2d_recon_b` (recon_tmpl.c:3068).
 ///
 /// Blocks larger than 64px in either dimension (`imax(bw4,bh4) > 16`) are not
@@ -9537,19 +9552,6 @@ fn recon_b_intra<BD: crate::pixel::BitDepth>(
     let bh4 = b_dim[1] as i32;
 
     if imax(bw4, bh4) > 16 {
-        // Split into 64x64 (or 128x128) sub-blocks. csplit[bs - 128x128][ss].
-        const CSPLIT: [[BlockSize; 3]; 3] = [
-            // BS_128x128
-            [
-                BlockSize::Bs64x64,
-                BlockSize::Bs128x64,
-                BlockSize::Bs128x128,
-            ],
-            // BS_128x64
-            [BlockSize::Bs64x64, BlockSize::Bs64x64, BlockSize::Bs128x64],
-            // BS_64x128
-            [BlockSize::Bs64x64, BlockSize::Bs64x64, BlockSize::Bs64x128],
-        ];
         let ss_hor = fi.ss_hor;
         let ss_ver = fi.ss_ver;
         let y_end = imin(by + bh4, fi.bh);
@@ -9569,14 +9571,6 @@ fn recon_b_intra<BD: crate::pixel::BitDepth>(
                 },
             )
         } else {
-            let csplit_row = (bs as i32 - BlockSize::Bs128x128 as i32) as usize;
-            // dav2d b07a0380: lossless chroma is not interleaved over 2x2 luma
-            // 64x64s; it splits like luma.
-            let csi = if recon.frame.seg_lossless[b.seg_id as usize] != 0 {
-                0
-            } else {
-                (ss_hor + ss_ver) as usize
-            };
             (
                 16,
                 if lbs == BlockSize::Invalid {
@@ -9587,7 +9581,7 @@ fn recon_b_intra<BD: crate::pixel::BitDepth>(
                 if cbs == BlockSize::Invalid {
                     BlockSize::Invalid
                 } else {
-                    CSPLIT[csplit_row][csi]
+                    chroma_chunk_size(bs, fi, recon.frame.seg_lossless[b.seg_id as usize] != 0)
                 },
             )
         };
@@ -15750,16 +15744,6 @@ fn recon_b_inter_split<BD: crate::pixel::BitDepth>(
     bw4: i32,
     bh4: i32,
 ) -> Result<(), ()> {
-    // csplit[bs - 128x128][ss] (recon_tmpl.c:3083). Identical to the intra path.
-    const CSPLIT: [[BlockSize; 3]; 3] = [
-        [
-            BlockSize::Bs64x64,
-            BlockSize::Bs128x64,
-            BlockSize::Bs128x128,
-        ],
-        [BlockSize::Bs64x64, BlockSize::Bs64x64, BlockSize::Bs128x64],
-        [BlockSize::Bs64x64, BlockSize::Bs64x64, BlockSize::Bs64x128],
-    ];
     let ss_hor = fi.ss_hor;
     let ss_ver = fi.ss_ver;
     let y_end = imin(by + bh4, fi.bh);
@@ -15779,14 +15763,6 @@ fn recon_b_inter_split<BD: crate::pixel::BitDepth>(
             },
         )
     } else {
-        let csplit_row = (bs as i32 - BlockSize::Bs128x128 as i32) as usize;
-        // dav2d b07a0380: lossless chroma is not interleaved over 2x2 luma
-        // 64x64s; it splits like luma.
-        let csi = if recon.frame.seg_lossless[b.seg_id as usize] != 0 {
-            0
-        } else {
-            (ss_hor + ss_ver) as usize
-        };
         (
             16,
             if lbs == BlockSize::Invalid {
@@ -15797,7 +15773,7 @@ fn recon_b_inter_split<BD: crate::pixel::BitDepth>(
             if cbs == BlockSize::Invalid {
                 BlockSize::Invalid
             } else {
-                CSPLIT[csplit_row][csi]
+                chroma_chunk_size(bs, fi, recon.frame.seg_lossless[b.seg_id as usize] != 0)
             },
         )
     };
@@ -16754,7 +16730,10 @@ fn recon_b_intra_chroma_phase<BD: crate::pixel::BitDepth>(
 
                     let params = crate::recon::DecodeCoefParams {
                         tx: uvtx,
-                        bs: cbs as u8 as usize,
+                        // §8.3.2 all_zero compares the V transform with the
+                        // original chroma block, even when this call processes
+                        // only one 64x64 transform unit of a larger block.
+                        bs: b.cbs as usize,
                         plane: (pl + 1) as i32,
                         intra: is_intra,
                         fsc: b.fsc != 0,
@@ -17071,7 +17050,7 @@ fn recon_b_intra_chroma_phase<BD: crate::pixel::BitDepth>(
             // CCTX cross-component transform (recon_tmpl.c:3882-3905).
             let cctx_enabled = recon.frame.seq_cctx
                 && !lossless
-                && crate::recon::cctx_allowed(recon.frame.layout, cbs as usize);
+                && crate::recon::cctx_allowed(recon.frame.layout, b.cbs as usize);
             // decode_coefs reads the CCTX type once U has `eob >= intra`, so
             // an IntraBC block (not `is_intra` here) carries one even for a
             // lone DC coefficient, and avm applies it (`skip_cctx` is 0 for
@@ -18175,6 +18154,13 @@ fn mc_blend<BD: crate::pixel::BitDepth>(
     }
 }
 
+// AV2 §5.20.3.2. The implied VERT at a right edge must also be
+// allowed. In 4:2:2 its 128/256-wide square would yield unsupported
+// 32x128 or 64x256 chroma residuals. Widths are in 4-sample units.
+fn square_allows_vertical_partition(layout: crate::headers::PixelLayout, side4: i32) -> bool {
+    side4 < 32 || layout != crate::headers::PixelLayout::I422
+}
+
 pub fn decode_sb<BD: crate::pixel::BitDepth>(
     fi: &SbFrameInfo,
     bx: &mut i32,
@@ -18229,6 +18215,9 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
     let qh4 = hh4 >> 1;
     let have_h_split = fi.bw > *bx + hw4;
     let have_v_split = fi.bh > *by + hh4;
+    let square_split = matches!(bs, BlockSize::Bs128x128 | BlockSize::Bs256x256)
+        && have_v_split
+        && (have_h_split || !square_allows_vertical_partition(recon.frame.layout, bw4));
     let cbs_orig = cbs;
 
     if lbs == BlockSize::Bs64x64 && cbs == BlockSize::Bs64x64 && fi.sdp && !fi.is_inter_or_switch {
@@ -18308,12 +18297,15 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
             bp = BlockPartition::None;
         } else if !have_h_split || !have_v_split {
             if bw4 == bh4 {
-                dir = have_v_split as i32;
-                bp = if !have_v_split {
-                    BlockPartition::H
-                } else {
-                    BlockPartition::V
-                };
+                // With VERT unavailable, active 4:2:2 blocks still read
+                // do_square_split to distinguish SPLIT from HORZ.
+                if !have_v_split {
+                    dir = 0;
+                    bp = BlockPartition::H;
+                } else if !square_split {
+                    dir = 1;
+                    bp = BlockPartition::V;
+                }
             } else if bw4 > bh4 {
                 if !have_h_split || fi.bh <= *by + qh4 {
                     dir = 1;
@@ -18379,10 +18371,7 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
                 if is_split == 0 {
                     bp = BlockPartition::None;
                 } else {
-                    if (bs == BlockSize::Bs128x128 || bs == BlockSize::Bs256x256)
-                        && have_v_split
-                        && have_h_split
-                    {
+                    if square_split {
                         let ctx3 = (ctx1 + (bs == BlockSize::Bs256x256) as i32 * 4) as usize;
                         let is_square = msac.decode_bool_adapt(cdf_m.part_square(ctx3));
                         if is_square != 0 {
@@ -18793,117 +18782,48 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
             }
         }
         BlockPartition::Split => {
-            // For valid streams a square SPLIT is only decoded when both child
-            // splits are available and cbs == lbs (dav2d asserts the same). A
-            // malformed stream can desync the partition decode and reach here
-            // with the invariant broken; abort the tile gracefully instead of
-            // panicking. No effect on valid input.
-            if !(have_v_split && have_h_split && cbs == lbs) {
+            // A 4:2:2 right edge can signal SPLIT even though both
+            // right-hand quadrants are outside the picture.
+            if !square_split || cbs != lbs {
                 return Err(());
             }
             let sbs = unsafe { BlockSize::from_raw(pcc.part[0][3]) };
-            decode_sb(
-                fi,
-                bx,
-                by,
-                cbx,
-                cby,
-                intra_region,
-                sdp_cfl_disallowed,
-                pass,
-                a,
-                l,
-                msac,
-                cdf_m,
-                cdf_mv,
-                cdf_dmv,
-                recon,
-                part_w,
-                part_w_idx,
-                part_r,
-                part_r_idx,
-                sbs,
-                sbs,
-                &mut child_dir,
-            )?;
-            *bx += hw4;
-            decode_sb(
-                fi,
-                bx,
-                by,
-                cbx,
-                cby,
-                intra_region,
-                sdp_cfl_disallowed,
-                pass,
-                a,
-                l,
-                msac,
-                cdf_m,
-                cdf_mv,
-                cdf_dmv,
-                recon,
-                part_w,
-                part_w_idx,
-                part_r,
-                part_r_idx,
-                sbs,
-                sbs,
-                &mut child_dir,
-            )?;
-            *bx -= hw4;
-            *by += hh4;
-            decode_sb(
-                fi,
-                bx,
-                by,
-                cbx,
-                cby,
-                intra_region,
-                sdp_cfl_disallowed,
-                pass,
-                a,
-                l,
-                msac,
-                cdf_m,
-                cdf_mv,
-                cdf_dmv,
-                recon,
-                part_w,
-                part_w_idx,
-                part_r,
-                part_r_idx,
-                sbs,
-                sbs,
-                &mut child_dir,
-            )?;
-            *bx += hw4;
-            decode_sb(
-                fi,
-                bx,
-                by,
-                cbx,
-                cby,
-                intra_region,
-                sdp_cfl_disallowed,
-                pass,
-                a,
-                l,
-                msac,
-                cdf_m,
-                cdf_mv,
-                cdf_dmv,
-                recon,
-                part_w,
-                part_w_idx,
-                part_r,
-                part_r_idx,
-                sbs,
-                sbs,
-                &mut child_dir,
-            )?;
-            *bx -= hw4;
-            *by -= hh4;
+            let (x0, y0) = (*bx, *by);
+            for y in [y0, y0 + hh4] {
+                *by = y;
+                for x in [x0, x0 + hw4] {
+                    if x >= fi.bw {
+                        break;
+                    }
+                    *bx = x;
+                    decode_sb(
+                        fi,
+                        bx,
+                        by,
+                        cbx,
+                        cby,
+                        intra_region,
+                        sdp_cfl_disallowed,
+                        pass,
+                        a,
+                        l,
+                        msac,
+                        cdf_m,
+                        cdf_mv,
+                        cdf_dmv,
+                        recon,
+                        part_w,
+                        part_w_idx,
+                        part_r,
+                        part_r_idx,
+                        sbs,
+                        sbs,
+                        &mut child_dir,
+                    )?;
+                }
+            }
+            *bx = x0;
+            *by = y0;
         }
         BlockPartition::V3 => {
             assert!(qw4 > 0 && hh4 > 0);

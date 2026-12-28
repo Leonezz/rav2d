@@ -3203,24 +3203,105 @@ fn bit_exact_bru_partial_updates() {
     }
 }
 
+// AVM 1.0.0 --sb-size=128 --cpu-used=9 --end-usage=q --qp=138
+// --lag-in-frames=0 --enable-tip=0, one input frame with --limit=2.
+// Plane p = 0, 1, 2 is constant 60 + 44*p, except for split-* where
+// it is 24 + 31*p + (x+y)%100 at plane coordinates (x,y). For 10-bit,
+// multiply by four and add (x+y+p)%4. Hash packed Y, Cb, Cr from avmdec.
+#[test]
+fn bit_exact_large_chroma_blocks() {
+    for (name, size, md5) in [
+        // A 128x128 right edge implies VERT in I420. I422 signals HORZ
+        // or SPLIT because a 32x128 chroma residual is unavailable.
+        (
+            "edge-420.obu",
+            (64, 128, 8, 1),
+            "d3c4e8a75fd2d1008e8808c9dd7bfae9",
+        ),
+        (
+            "edge-422.obu",
+            (64, 128, 8, 2),
+            "c23e972d83a86a002b53e9d2436bcace",
+        ),
+        (
+            "edge-422-10bit.obu",
+            (64, 128, 10, 2),
+            "7d1f0b44589bd7a7f35e6dd6c5fec6d1",
+        ),
+        (
+            "split-422.obu",
+            (32, 72, 8, 2),
+            "10d5ab3c20cb04a309cedd7f262ddc8d",
+        ),
+        (
+            "split-422-10bit.obu",
+            (32, 72, 10, 2),
+            "1b12584e790daa9873eaf529bd53b92c",
+        ),
+        // A wide I422 block uses one 64x64 chroma transform. Larger
+        // blocks derive the V skip context from the full chroma size.
+        (
+            "wide-422.obu",
+            (128, 64, 8, 2),
+            "c23e972d83a86a002b53e9d2436bcace",
+        ),
+        (
+            "large-422.obu",
+            (128, 128, 8, 2),
+            "bb1001f30c7098e18fe264c3d0ee705c",
+        ),
+        (
+            "large-444-10bit.obu",
+            (72, 72, 10, 3),
+            "aab585d97beb0e8c14b07d628b18e49c",
+        ),
+    ] {
+        for threads in [1, 4] {
+            let frames = rav2d_decode_threads(&data(name), threads, false);
+            assert_eq!(frames.len(), 1, "{name} with {threads} threads");
+            let frame = &frames[0];
+            assert_eq!((frame.w, frame.h, frame.bpc, frame.layout), size, "{name}");
+            let mut output = Md5::new();
+            for plane in &frame.planes {
+                output.update(plane);
+            }
+            assert_eq!(output.finish(), md5, "{name} with {threads} threads");
+        }
+    }
+}
+
 #[test]
 fn bit_exact_high_chroma_bridge_planes() {
     use rav2d::{Data, Decoder, Settings};
 
-    // AVM 1.0.0: retain the first 64x64 TU of each clip, then bridge
-    // slot 0 to 39x43 and display it with SEF. Hash the second picture.
-    for (name, key_len, layout, md5) in [
+    // AVM 1.0.0: retain the first TU of each clip, then bridge
+    // slot 0 and display it with SEF. Hash the second picture.
+    for (name, key_len, (w, h, bpc, layout), md5) in [
         (
             "avmenc/avmenc-i422.obu",
             832,
-            2,
+            (39, 43, 8, 2),
             "721e544576fa838826d5041734349b03",
         ),
         (
             "avmenc/avmenc-i444.obu",
             885,
-            3,
+            (39, 43, 8, 3),
             "63d441d1b0be50c1d7f3ee5871061f22",
+        ),
+        // A 128x128 inactive I422 block at the right edge stays
+        // unsplit. Splitting it would change the scaled filter phases.
+        (
+            "split-422.obu",
+            98,
+            (31, 69, 8, 2),
+            "661a6ce93419d37cd39375c35aa01694",
+        ),
+        (
+            "split-422-10bit.obu",
+            103,
+            (31, 69, 10, 2),
+            "257ba3a9fc7e8253aab6a6e8a9d10cd1",
         ),
     ] {
         let bytes = std::fs::read(data(name)).unwrap();
@@ -3236,12 +3317,12 @@ fn bit_exact_high_chroma_bridge_planes() {
                 .unwrap();
             let key = decoder.get_picture().unwrap();
             let bridge = decoder
-                .reconstruct_bridge(0, key.frame_hdr.as_ref().unwrap(), (39, 43), 1, 0)
+                .reconstruct_bridge(0, key.frame_hdr.as_ref().unwrap(), (w, h), 1, 0)
                 .unwrap();
             let frame = rav2d_picture_planes(&bridge);
             assert_eq!(
                 (frame.w, frame.h, frame.bpc, frame.layout),
-                (39, 43, 8, layout)
+                (w as i32, h as i32, bpc, layout)
             );
             let mut output = Md5::new();
             for plane in &frame.planes {

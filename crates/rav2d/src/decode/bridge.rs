@@ -106,10 +106,11 @@ fn blocks(
     y: i32,
     w: i32,
     h: i32,
-    cols: i32,
-    rows: i32,
+    bounds: (i32, i32),
+    layout: PixelLayout,
     leaf: &mut impl FnMut(i32, i32, i32, i32),
 ) {
+    let (cols, rows) = bounds;
     if x >= cols || y >= rows {
         return;
     }
@@ -122,15 +123,15 @@ fn blocks(
             h > w && (!has_rows || h >= 32 || (w >= 4 && x + w / 4 >= cols))
         };
         let vertical = if w == h {
-            has_rows
+            has_rows && super::square_allows_vertical_partition(layout, w)
         } else {
             w > h && (!has_cols || w >= 32 || (h >= 4 && y + h / 4 >= rows))
         };
         if horizontal || vertical {
             let dw = if vertical { w / 2 } else { w };
             let dh = if horizontal { h / 2 } else { h };
-            blocks(x, y, dw, dh, cols, rows, leaf);
-            blocks(x + w - dw, y + h - dh, dw, dh, cols, rows, leaf);
+            blocks(x, y, dw, dh, bounds, layout, leaf);
+            blocks(x + w - dw, y + h - dh, dw, dh, bounds, layout, leaf);
             return;
         }
     }
@@ -150,6 +151,7 @@ fn predict_planes<BD: BitDepth>(fc: &mut FrameContext, bd: BD) -> Result<(), ()>
         }
     }
     let sb = fc.sb_step;
+    let bounds = (fc.bw, fc.bh);
     let mut scratch = vec![BD::Pixel::default(); (sb * sb * 16) as usize];
     let planes = if dst.p.layout == PixelLayout::I400 {
         1
@@ -178,7 +180,7 @@ fn predict_planes<BD: BitDepth>(fc: &mut FrameContext, bd: BD) -> Result<(), ()>
         };
         for y in (0..fc.bh).step_by(sb as usize) {
             for x in (0..fc.bw).step_by(sb as usize) {
-                blocks(x, y, sb, sb, fc.bw, fc.bh, &mut |bx, by, bw, bh| {
+                blocks(x, y, sb, sb, bounds, dst.p.layout, &mut |bx, by, bw, bh| {
                     let pitch = (bw * x_mul) as usize;
                     inter_mc_plane_scaled(
                         bd,
