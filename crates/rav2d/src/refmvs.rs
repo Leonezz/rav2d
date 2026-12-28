@@ -2987,8 +2987,8 @@ pub fn init_frame(
     rf: &mut Frame,
     seq_hdr: &crate::headers::SequenceHeader,
     frm_hdr: &crate::headers::FrameHeader,
-    ref_poc: &[u8; 7],
-    ref_ref_poc: &[[u8; 7]; 7],
+    ref_poc: &[i32; 7],
+    ref_ref_poc: &[[i32; 7]; 7],
     refcnt: &[u8; 7],
     rp_ref: &[Option<Vec<TemporalBlock>>; 7],
     have_threading: bool,
@@ -3054,7 +3054,7 @@ pub fn init_frame(
         rf.rp_ref[n] = rp_ref[n].clone().unwrap_or_default();
     }
 
-    let poc = frm_hdr.frame_offset as i32;
+    let poc = frm_hdr.display_order_hint;
     let nbits = seq_hdr.order_hint_n_bits as i32;
     let n_refs = frm_hdr.n_ref_frames as usize;
 
@@ -3068,19 +3068,19 @@ pub fn init_frame(
     let overlay: [bool; 7] = std::array::from_fn(|i| saved(i).contains(&ref_poc[i]));
 
     for i in 0..n_refs {
-        let poc_diff = get_poc_diff(nbits, ref_poc[i] as i32, poc);
+        let poc_diff = get_poc_diff(ref_poc[i], poc);
         rf.ref_sign[i] = (poc_diff < 0) as u8;
-        rf.pocdiff[i] = iclip(get_poc_diff(nbits, poc, ref_poc[i] as i32), -31, 31) as i8;
+        rf.pocdiff[i] = iclip(get_poc_diff(poc, ref_poc[i]), -31, 31) as i8;
         rf.abspocdiff[i] = rf.pocdiff[i].unsigned_abs();
         for (n, &hint) in saved(i).iter().enumerate() {
-            ref2ref[i][n] = get_poc_diff(nbits, ref_poc[i] as i32, hint as i32) as i8;
+            ref2ref[i][n] = get_poc_diff(ref_poc[i], hint) as i8;
             if ref2ref[i][n] > 0 {
                 have_ref_sign[i][0] = 1;
             }
             if ref2ref[i][n] < 0 {
                 have_ref_sign[i][1] = 1;
             }
-            ref2cur[i][n] = get_poc_diff(nbits, poc, hint as i32) as i8;
+            ref2cur[i][n] = get_poc_diff(poc, hint) as i8;
             let mut m = 0;
             while m < n_refs {
                 if hint == ref_poc[m] && !overlay[m] {
@@ -3108,7 +3108,7 @@ pub fn init_frame(
             let flip = if rf.pocdiff[i] == 0 || rf.pocdiff[n] == 0 {
                 0
             } else if rf.ref_sign[i] == rf.ref_sign[n] {
-                (get_poc_diff(nbits, ref_poc[i] as i32, ref_poc[n] as i32) < 0) as u64
+                (get_poc_diff(ref_poc[i], ref_poc[n]) < 0) as u64
             } else {
                 rf.ref_sign[n] as u64
             };
@@ -3124,15 +3124,15 @@ pub fn init_frame(
     }
     if frm_hdr.tip.frame_mode != 0 {
         let tip_ref = unsafe { rf.tip.r#ref.r };
-        let tip0poc = ref_poc[tip_ref[0] as usize] as i32;
-        let tip1poc = ref_poc[tip_ref[1] as usize] as i32;
+        let tip0poc = ref_poc[tip_ref[0] as usize];
+        let tip1poc = ref_poc[tip_ref[1] as usize];
         // dav2d 7b11d3e9: with both refs on one side the projection runs the
         // other way.
         let bothside = frm_hdr.has_bothside_refs != 0;
         let d2 = if bothside {
-            get_poc_diff(nbits, tip1poc, tip0poc)
+            get_poc_diff(tip1poc, tip0poc)
         } else {
-            get_poc_diff(nbits, tip0poc, tip1poc)
+            get_poc_diff(tip0poc, tip1poc)
         };
         rf.tip.delta = d2.unsigned_abs() as i8;
         let d1 = rf.pocdiff[tip_ref[0] as usize] as i32;
@@ -3196,9 +3196,8 @@ pub fn init_frame(
                 let o = (rev_topo_order[tip_ref[0] as usize] > rev_topo_order[tip_ref[1] as usize])
                     as usize;
                 let dir = (get_poc_diff(
-                    nbits,
-                    ref_poc[tip_ref[1 - o] as usize] as i32,
-                    ref_poc[tip_ref[o] as usize] as i32,
+                    ref_poc[tip_ref[1 - o] as usize],
+                    ref_poc[tip_ref[o] as usize],
                 ) < 0) as u8;
                 let n_mfmvs = rf.n_mfmvs as usize;
                 rf.mfmv[n_mfmvs] = MfmvRef {
@@ -3369,15 +3368,15 @@ pub fn init_frame(
             }
 
             for n in 0..rf.n_mfmvs as usize {
-                let rpoc = ref_poc[rf.mfmv[n].r#ref as usize] as i32;
-                let diff1 = get_poc_diff(nbits, rpoc, frm_hdr.frame_offset as i32);
+                let rpoc = ref_poc[rf.mfmv[n].r#ref as usize];
+                let diff1 = get_poc_diff(rpoc, frm_hdr.display_order_hint);
                 if diff1.abs() > 31 {
                     rf.mfmv_ref2cur[n] = INVALID_REF2CUR;
                 } else {
                     rf.mfmv_ref2cur[n] = diff1 as i8;
                     for m in 0..7 {
-                        let rrpoc = ref_ref_poc[rf.mfmv[n].r#ref as usize][m] as i32;
-                        let diff2 = get_poc_diff(nbits, rpoc, rrpoc);
+                        let rrpoc = ref_ref_poc[rf.mfmv[n].r#ref as usize][m];
+                        let diff2 = get_poc_diff(rpoc, rrpoc);
                         rf.mfmv_ref2ref[n][m] = if ((diff2 + 31) as u32) < 63 {
                             diff2 as i8
                         } else {
@@ -4854,7 +4853,7 @@ mod tests {
         frm_hdr.tmvp_sample_step = 1;
 
         let ref_poc = [1, 2, 3, 0, 0, 0, 0];
-        let ref_ref_poc = [[0u8; 7]; 7];
+        let ref_ref_poc = [[0; 7]; 7];
         let refcnt = [0u8; 7];
         let rp_ref: [Option<Vec<TemporalBlock>>; 7] = Default::default();
 
@@ -4894,6 +4893,7 @@ mod tests {
             height: 64,
             n_ref_frames: 2,
             frame_offset: 3,
+            display_order_hint: 3,
             tmvp_sample_step: 1,
             use_ref_frame_mvs: 1,
             motion_field_order: [0, 1, 0, 0, 0, 0, 0],
@@ -4938,7 +4938,7 @@ mod tests {
         frm_hdr.use_ref_frame_mvs = 1;
 
         let ref_poc = [5, 3, 0, 0, 0, 0, 0];
-        let ref_ref_poc = [[0u8; 7]; 7];
+        let ref_ref_poc = [[0; 7]; 7];
         let refcnt = [1, 1, 0, 0, 0, 0, 0];
         let rp_ref: [Option<Vec<TemporalBlock>>; 7] = [
             Some(vec![TemporalBlock::default()]),

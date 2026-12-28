@@ -4394,19 +4394,11 @@ fn global_warp_allowed(header: &FrameHeader, index: usize) -> bool {
 pub fn submit_frame(
     c: &mut crate::internal::DecoderContext,
     n_tc: i32,
-    display_order_hint: u32,
     user_qm: Option<std::sync::Arc<crate::quantizer::UserMatrices>>,
 ) -> Result<(), ()> {
     let frame_hdr = c.frame_hdr.clone().ok_or(())?;
-    let shared = reconstruct_and_store(
-        c,
-        n_tc,
-        display_order_hint,
-        user_qm,
-        frame_hdr.clone(),
-        FrameInput::Coded,
-    )
-    .map_err(|_| ())?;
+    let shared = reconstruct_and_store(c, n_tc, user_qm, frame_hdr.clone(), FrameInput::Coded)
+        .map_err(|_| ())?;
 
     // Hand the reconstructed picture to the output path, but only if the
     // bitstream asks to show it now (dav2d decode.c:5510). A frame coded for
@@ -4448,7 +4440,6 @@ fn save_inactive_mvs(fc: &mut crate::internal::FrameContext, reference: u8) {
 fn reconstruct_and_store(
     c: &mut crate::internal::DecoderContext,
     n_tc: i32,
-    display_order_hint: u32,
     user_qm: Option<std::sync::Arc<crate::quantizer::UserMatrices>>,
     frame_hdr: std::sync::Arc<FrameHeader>,
     input: FrameInput,
@@ -4648,17 +4639,16 @@ fn reconstruct_and_store(
     let use_rfm = is_inter_or_switch || allow_intrabc;
     if use_rfm {
         if is_inter_or_switch {
-            let poc = frame_hdr.frame_offset as i32;
-            let nbits = seq_hdr.order_hint_n_bits as i32;
+            let poc = frame_hdr.display_order_hint;
             let mut furthest_future_refidx: i32 = -2;
             for i in 0..7 {
                 let rpoc = fc.refp[i]
                     .frame_hdr
                     .as_ref()
-                    .map(|h| h.frame_offset as i32)
+                    .map(|h| frame_hdr.reference_order(h))
                     .unwrap_or(0);
-                fc.refpoc[i] = rpoc as u8;
-                let delta = crate::env::get_poc_diff(nbits, rpoc, poc);
+                fc.refpoc[i] = rpoc;
+                let delta = crate::env::get_poc_diff(rpoc, poc);
                 fc.refdist[i] = delta as i8;
                 fc.absrefdist[i] = delta.unsigned_abs() as u8;
                 fc.refdir[i] = (delta > 0) as u8;
@@ -4819,7 +4809,6 @@ fn reconstruct_and_store(
         if refresh & (1 << i) != 0 {
             c.refs[i].p.pic = Some(shared.clone());
             c.refs[i].p.frame_hdr = Some(frame_hdr.clone());
-            c.refs[i].p.display_order_hint = display_order_hint;
             c.refs[i].p.showable = frame_hdr.show_immediate == 0;
             c.refs[i].cdf = out_cdf_for_refs.clone();
             c.refs[i].segmap = if frame_hdr.segmentation.update_map != 0 {
@@ -4859,7 +4848,7 @@ fn reconstruct_and_store(
 /// it (dav2d `queue_append`).
 pub(crate) fn queue_append(c: &mut crate::internal::DecoderContext, pic: crate::picture::Picture) {
     if let Some(fh) = pic.frame_hdr.as_ref() {
-        c.dpb_poc = fh.frame_offset;
+        c.dpb_poc = fh.display_order_hint;
     }
     c.frame_out.push(pic);
 }
@@ -4875,7 +4864,7 @@ fn queue_append_ref(c: &mut crate::internal::DecoderContext, n: usize) {
 }
 
 /// Display POC of the picture stored in reference slot `n`.
-fn ref_slot_poc(c: &crate::internal::DecoderContext, n: usize) -> Option<u8> {
+fn ref_slot_poc(c: &crate::internal::DecoderContext, n: usize) -> Option<i32> {
     let slot = &c.refs[n].p;
     let hdr = slot.frame_hdr.as_ref()?;
     if hdr.show_implicit == 0 {
@@ -4885,12 +4874,7 @@ fn ref_slot_poc(c: &crate::internal::DecoderContext, n: usize) -> Option<u8> {
     if !pic.has_data() {
         return None;
     }
-    Some(
-        pic.frame_hdr
-            .as_ref()
-            .map(|h| h.frame_offset)
-            .unwrap_or(hdr.frame_offset),
-    )
+    Some(hdr.display_order_hint)
 }
 
 /// The deferred reference that comes next in display order: the smallest POC
@@ -4901,7 +4885,6 @@ fn ref_slot_poc(c: &crate::internal::DecoderContext, n: usize) -> Option<u8> {
 /// `queue_flush` passes `None` at end of stream, where everything left is due.
 fn next_deferred_ref(
     c: &crate::internal::DecoderContext,
-    nb: i32,
     mask: u32,
     limit: Option<i32>,
 ) -> Option<usize> {
@@ -4914,14 +4897,8 @@ fn next_deferred_ref(
         let Some(ipoc) = ref_slot_poc(c, n) else {
             continue;
         };
-        let ipoc = ipoc as i32;
-        if crate::env::get_poc_diff(nb, ipoc, c.dpb_poc as i32) <= 0 {
+        if ipoc <= c.dpb_poc || bound.is_some_and(|b| ipoc >= b) {
             continue;
-        }
-        if let Some(b) = bound {
-            if crate::env::get_poc_diff(nb, ipoc, b) >= 0 {
-                continue;
-            }
         }
         cand = Some(n);
         bound = Some(ipoc);
@@ -4932,20 +4909,15 @@ fn next_deferred_ref(
 /// Queue `pic` for display, along with any deferred frames whose turn it makes
 /// due (dav2d `dav2d_queue_output`).
 pub(crate) fn queue_output(c: &mut crate::internal::DecoderContext, pic: crate::picture::Picture) {
-    let nb = match (c.output_invisible_frames, c.seq_hdr.as_ref()) {
-        // Output-invisible mode hands frames over in coding order by design,
-        // and without a sequence header there is no order-hint arithmetic.
-        (false, Some(seq)) => seq.order_hint_n_bits as i32,
-        _ => {
-            queue_append(c, pic);
-            return;
-        }
-    };
-    let poc = pic.frame_hdr.as_ref().map(|h| h.frame_offset as i32);
+    if c.output_invisible_frames || c.seq_hdr.is_none() {
+        queue_append(c, pic);
+        return;
+    }
+    let poc = pic.frame_hdr.as_ref().map(|h| h.display_order_hint);
 
     // Deferred frames that belong before this one, earliest first.
     let mut mask = 0u32;
-    while let Some(n) = next_deferred_ref(c, nb, mask, poc) {
+    while let Some(n) = next_deferred_ref(c, mask, poc) {
         mask |= 1 << n;
         queue_append_ref(c, n);
     }
@@ -4955,12 +4927,8 @@ pub(crate) fn queue_output(c: &mut crate::internal::DecoderContext, pic: crate::
     // Then any deferred frame that directly follows the one just shown, and
     // whatever directly follows that.
     loop {
-        let next = (0..crate::headers::NUM_REF_FRAMES).find(|&n| {
-            mask & (1 << n) == 0
-                && ref_slot_poc(c, n).is_some_and(|ipoc| {
-                    crate::env::get_poc_diff(nb, ipoc as i32, c.dpb_poc as i32) == 1
-                })
-        });
+        let next = (0..crate::headers::NUM_REF_FRAMES)
+            .find(|&n| mask & (1 << n) == 0 && ref_slot_poc(c, n) == Some(c.dpb_poc + 1));
         let Some(n) = next else { break };
         mask |= 1 << n;
         queue_append_ref(c, n);
@@ -4973,13 +4941,8 @@ pub(crate) fn queue_flush(c: &mut crate::internal::DecoderContext) {
     if c.seq_hdr.is_none() {
         return;
     }
-    let nb = c
-        .seq_hdr
-        .as_ref()
-        .map(|s| s.order_hint_n_bits as i32)
-        .unwrap();
     let mut mask = 0u32;
-    while let Some(n) = next_deferred_ref(c, nb, mask, None) {
+    while let Some(n) = next_deferred_ref(c, mask, None) {
         mask |= 1 << n;
         queue_append_ref(c, n);
     }
@@ -5382,7 +5345,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             }
             // "p<poc>" traces all blocks of a given frame_offset.
             if let Some(rest) = s.strip_prefix('p') {
-                if let Ok(p) = rest.parse::<u8>() {
+                if let Ok(p) = rest.parse::<u16>() {
                     return recon.frm_hdr.frame_offset == p;
                 }
             }

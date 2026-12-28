@@ -64,6 +64,7 @@ pub(crate) fn reconstruct(
     let mut hdr = FrameHeader {
         frame_type: FrameType::Inter,
         frame_offset: producer.frame_offset,
+        display_order_hint: producer.display_order_hint,
         xlayer_id: producer.xlayer_id,
         tlayer_id,
         ltr_id: -1,
@@ -88,15 +89,7 @@ pub(crate) fn reconstruct(
         ..Default::default()
     };
     hdr.gmv.m.fill(DEFAULT_WM_PARAMS);
-    let display_order_hint = slot.display_order_hint;
-    reconstruct_and_store(
-        ctx,
-        1,
-        display_order_hint,
-        None,
-        Arc::new(hdr),
-        FrameInput::Bridge,
-    )
+    reconstruct_and_store(ctx, 1, None, Arc::new(hdr), FrameInput::Bridge)
 }
 
 pub(super) fn predict(fc: &mut FrameContext) -> Result<(), ()> {

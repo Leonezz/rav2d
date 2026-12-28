@@ -234,8 +234,8 @@ pub struct FrameContext {
     pub cur_ccsomap: Vec<u8>,
     pub prev_ccsomap: [Option<Vec<u8>>; 3],
 
-    pub refpoc: [u8; 7],
-    pub refrefpoc: [[u8; 7]; 7],
+    pub refpoc: [i32; 7],
+    pub refrefpoc: [[i32; 7]; 7],
     pub refcnt: [u8; 7],
     pub refdir: [u8; 8],
     pub refdir_intra: i8,
@@ -302,8 +302,6 @@ pub struct FrameContext {
 pub struct ThreadPicture {
     pub visible: bool,
     pub showable: bool,
-    /// Expanded order committed alongside decoded pixels in BRU sequences.
-    pub display_order_hint: u32,
     pub frame_hdr: Option<Arc<FrameHeader>>,
     pub progress: [Arc<AtomicU32>; 2],
     /// Shared decoded picture pixels. Set when this slot references a fully
@@ -369,7 +367,6 @@ pub struct CdfThreadContext {
 /// Original, unaligned frame header retained only while more groups follow.
 /// The first bit of payload is is_first_tile_group, outside the copy.
 pub(crate) struct TileHeader {
-    pub display_order_hint: u32,
     pub kind: crate::headers::ObuType,
     pub payload: Vec<u8>,
     pub bits: u32,
@@ -435,7 +432,9 @@ pub struct DecoderContext {
     /// Display position of the most recently queued frame (dav2d `c->dpb_poc`).
     /// The deferred-frame scans measure against it to decide which stored
     /// references are due for display.
-    pub dpb_poc: u8,
+    pub dpb_poc: i32,
+    /// Taken by the first frame header in a projected input packet.
+    pub order_context: Option<crate::OrderHintContext>,
 
     /// Worker-thread budget (`Settings.n_threads` resolved to `n_tc`). Used to
     /// parallelise the disjoint-output display passes (output-frame copy / film
@@ -445,6 +444,7 @@ pub struct DecoderContext {
 
 impl DecoderContext {
     pub(crate) fn discard_tile_groups(&mut self) {
+        self.order_context = None;
         self.frame_hdr = None;
         self.tile.clear();
         self.n_tile_data = 0;
@@ -459,7 +459,7 @@ pub struct RefState {
     pub segmap: Option<Vec<u8>>,
     pub refmvs: Option<Vec<refmvs::TemporalBlock>>,
     pub ccsomap: Option<Vec<u8>>,
-    pub refpoc: [u8; 7],
+    pub refpoc: [i32; 7],
     /// Entropy CDF saved by the frame that wrote this slot (dav2d `c->cdf[i]`).
     /// `None` until a frame refreshes this slot. Cloned into the next frame's
     /// `in_cdf` when it selects this slot as `primary_ref_frame`.

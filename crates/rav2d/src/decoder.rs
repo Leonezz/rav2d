@@ -267,7 +267,8 @@ impl Decoder {
             frame_out: Vec::new(),
             #[cfg(feature = "block-map")]
             block_request: None,
-            dpb_poc: 0,
+            dpb_poc: -1,
+            order_context: None,
             n_tc,
         };
 
@@ -346,6 +347,22 @@ impl Decoder {
         )
     }
 
+    /// Submit one frame whose source layer maps, valid reference slots or
+    /// switch header were projected into a different coded representation.
+    /// The view only applies to the next frame header in this packet.
+    pub fn send_projected_frame(
+        &mut self,
+        data: Data,
+        context: crate::OrderHintContext,
+    ) -> Result<(), Rav2dError> {
+        if self.ctx.frame_hdr.is_some() {
+            return Err(Rav2dError::InvalidParam);
+        }
+        self.send_data(Some(data))?;
+        self.ctx.order_context = Some(context);
+        Ok(())
+    }
+
     pub fn send_data(&mut self, data: Option<Data>) -> Result<(), Rav2dError> {
         match data {
             None => {
@@ -362,6 +379,7 @@ impl Decoder {
                 if self.input.has_data() {
                     return Err(Rav2dError::Again);
                 }
+                self.ctx.order_context = None;
                 self.input = d;
                 Ok(())
             }
@@ -440,6 +458,9 @@ impl Decoder {
                     assert!(consumed <= self.input.len());
                     self.input.consume(consumed);
                     if self.input.is_empty() {
+                        // Even a header-only packet must not leak a source
+                        // view into the next packet on a successful parse.
+                        self.ctx.order_context = None;
                         self.input.unref();
                     }
                     // A single parse_obus call may finish several frames; they
@@ -516,7 +537,7 @@ impl Decoder {
         // can be the last owner of a large allocation in multiple slots.
         self.ctx.refs = Default::default();
         self.ctx.frame_out.clear();
-        self.ctx.dpb_poc = 0;
+        self.ctx.dpb_poc = -1;
 
         self.ctx.discard_tile_groups();
         self.ctx.seq_hdr = None;
@@ -685,6 +706,41 @@ mod tests {
     }
 
     #[test]
+    fn projected_order_state_follows_the_accepted_packet() {
+        let mut d = Decoder::open(&Settings::default()).unwrap();
+        let view = crate::OrderHintContext {
+            valid_slots: 0b101,
+            temporal_layers: 1,
+            embedded_layers: 1,
+            restricted_switch: true,
+        };
+        let delimiter = || Data::wrap(vec![1, 0x08]);
+        d.send_projected_frame(delimiter(), view).unwrap();
+        assert_eq!(
+            d.send_projected_frame(
+                delimiter(),
+                crate::OrderHintContext {
+                    valid_slots: 1,
+                    ..view
+                }
+            ),
+            Err(Rav2dError::Again)
+        );
+        assert_eq!(d.ctx.order_context.unwrap().valid_slots, 0b101);
+        assert_eq!(d.get_picture().err(), Some(Rav2dError::Again));
+        assert!(d.ctx.order_context.is_none());
+        d.send_projected_frame(Data::wrap(vec![0x7f]), view)
+            .unwrap();
+        assert_eq!(d.get_picture().err(), Some(Rav2dError::InvalidData));
+        assert!(d.ctx.order_context.is_none());
+        d.send_projected_frame(delimiter(), view).unwrap();
+        d.flush();
+        assert!(d.ctx.order_context.is_none());
+        d.send_data(Some(delimiter())).unwrap();
+        assert_eq!(d.get_picture().err(), Some(Rav2dError::Again));
+    }
+
+    #[test]
     fn test_get_picture_no_data() {
         let s = Settings::default();
         let mut d = Decoder::open(&s).unwrap();
@@ -738,13 +794,29 @@ mod tests {
             decoder.get_picture().unwrap();
             let producer = decoder.get_picture().unwrap();
             assert!(matches!(decoder.get_picture(), Err(Rav2dError::Again)));
-            assert_eq!(decoder.ctx.refs[0].p.display_order_hint, 65_612);
+            assert_eq!(
+                decoder.ctx.refs[0]
+                    .p
+                    .frame_hdr
+                    .as_ref()
+                    .unwrap()
+                    .display_order_hint,
+                65_612
+            );
             let header = producer.frame_hdr.as_ref().unwrap();
             if let Some(target) = target {
                 let bridge = decoder
                     .reconstruct_bridge(0, header, (128, 96), 1 << target, 0)
                     .unwrap();
-                assert_eq!(decoder.ctx.refs[target].p.display_order_hint, 65_612);
+                assert_eq!(
+                    decoder.ctx.refs[target]
+                        .p
+                        .frame_hdr
+                        .as_ref()
+                        .unwrap()
+                        .display_order_hint,
+                    65_612
+                );
                 assert_eq!(
                     bridge.frame_hdr.as_ref().unwrap().frame_offset,
                     header.frame_offset
@@ -762,11 +834,27 @@ mod tests {
                     decoder.get_picture(),
                     Err(Rav2dError::InvalidData)
                 ));
-                assert_eq!(decoder.ctx.refs[0].p.display_order_hint, 65_612);
+                assert_eq!(
+                    decoder.ctx.refs[0]
+                        .p
+                        .frame_hdr
+                        .as_ref()
+                        .unwrap()
+                        .display_order_hint,
+                    65_612
+                );
                 continue;
             }
             let next = decoder.get_picture().unwrap();
-            assert_eq!(decoder.ctx.refs[1].p.display_order_hint, 65_700);
+            assert_eq!(
+                decoder.ctx.refs[1]
+                    .p
+                    .frame_hdr
+                    .as_ref()
+                    .unwrap()
+                    .display_order_hint,
+                65_700
+            );
             for plane in 0..3 {
                 assert!(
                     next.plane_rows_bytes(plane)
@@ -852,7 +940,7 @@ mod tests {
         for slot in &decoder.ctx.refs[1..=2] {
             assert!(Arc::ptr_eq(slot.p.pic.as_ref().unwrap(), &bridge));
             assert!(Arc::ptr_eq(slot.p.frame_hdr.as_ref().unwrap(), hdr));
-            assert_eq!(slot.refpoc[0], original.frame_offset);
+            assert_eq!(slot.refpoc[0], original.display_order_hint);
             assert!(slot.segmap.is_none() && slot.ccsomap.is_none());
             assert_eq!(slot.cdf.as_ref().unwrap().m.data, defaults.m.data);
             assert_eq!(slot.cdf.as_ref().unwrap().coef.data, defaults.coef.data);

@@ -3314,7 +3314,8 @@ fn bru_order_wraps_with_stale_slots_and_restarts_at_a_new_key() {
             let pic = dec.get_picture().unwrap();
             let hdr = pic.frame_hdr.as_ref().unwrap();
             assert_eq!(pic.seq_hdr.as_ref().unwrap().order_hint_n_bits, bits);
-            assert_eq!(hdr.frame_offset, (order & ((1 << bits) - 1)) as u8);
+            assert_eq!(hdr.frame_offset, (order & ((1 << bits) - 1)) as u16);
+            assert_eq!(hdr.display_order_hint, order);
             assert_eq!(hdr.bru.is_some(), i != 0);
             let frame = rav2d_picture_planes(&pic);
             assert_eq!((frame.w, frame.h, frame.bpc, frame.layout), (128, 96, 8, 1));

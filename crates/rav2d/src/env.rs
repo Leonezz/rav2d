@@ -133,14 +133,17 @@ pub fn sm_uv_flag(b: &BlockContext, idx: usize) -> i32 {
     (m == 9 || m == 10 || m == 11) as i32
 }
 
+pub const RESTRICTED_OH: i32 = -1;
+
+/// §5.18.3.1. Inputs are expanded display orders, never coded low bits.
 #[inline(always)]
-pub fn get_poc_diff(order_hint_n_bits: i32, poc0: i32, poc1: i32) -> i32 {
-    if order_hint_n_bits == 0 {
-        return 0;
+pub fn get_poc_diff(a: i32, b: i32) -> i32 {
+    match (a, b) {
+        (RESTRICTED_OH, RESTRICTED_OH) => 0,
+        (RESTRICTED_OH, _) => 127,
+        (_, RESTRICTED_OH) => -127,
+        _ => (a - b).clamp(-127, 127),
     }
-    let mask = 1 << (order_hint_n_bits - 1);
-    let diff = poc0 - poc1;
-    (diff & (mask - 1)) - (diff & mask)
 }
 
 #[inline(always)]
@@ -575,9 +578,14 @@ mod tests {
 
     #[test]
     fn test_get_poc_diff() {
-        assert_eq!(get_poc_diff(0, 10, 5), 0);
-        assert_eq!(get_poc_diff(4, 10, 5), 5);
-        assert_eq!(get_poc_diff(4, 5, 10), -5);
+        for d in [0, 1, 5, 126, 127, 128, 129, 255, 256, 65_536, (1 << 29) - 1] {
+            assert_eq!(get_poc_diff(d, 0), d.min(127));
+            assert_eq!(get_poc_diff(0, d), -d.min(127));
+        }
+        assert_eq!(get_poc_diff(65_536, 65_535), 1);
+        assert_eq!(get_poc_diff(RESTRICTED_OH, 0), 127);
+        assert_eq!(get_poc_diff(0, RESTRICTED_OH), -127);
+        assert_eq!(get_poc_diff(RESTRICTED_OH, RESTRICTED_OH), 0);
     }
 
     #[test]

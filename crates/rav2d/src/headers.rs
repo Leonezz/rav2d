@@ -746,13 +746,30 @@ pub struct FhBru {
     pub tile_active: Vec<bool>,
 }
 
+/// Reference availability and layer dependencies of a single frame before
+/// an adapter rewrites its reference map or represents a switch as inter.
+/// The decoder still reads the coded order bits and expands them against
+/// its own committed frame headers (§5.18.2).
+#[derive(Clone, Copy, Debug)]
+pub struct OrderHintContext {
+    pub valid_slots: u16,
+    pub temporal_layers: u8,
+    pub embedded_layers: u8,
+    pub restricted_switch: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FrameHeader {
     pub id: u8,
     pub frame_type: FrameType,
     pub width: i32,
     pub height: i32,
-    pub frame_offset: u8,
+    /// Original order_hint before reconstruction of the high bits.
+    pub frame_offset: u16,
+    /// Expanded display order (§5.18.2), before relative-distance clipping.
+    pub display_order_hint: i32,
+    /// Previously available references can supply only their samples.
+    pub restricted_prediction_switch: bool,
     pub tlayer_id: u8,
     pub mlayer_id: u8,
     pub xlayer_id: u8,
@@ -816,6 +833,14 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    pub(crate) fn reference_order(&self, source: &FrameHeader) -> i32 {
+        if self.restricted_prediction_switch {
+            crate::env::RESTRICTED_OH
+        } else {
+            source.display_order_hint
+        }
+    }
+
     /// §7.23 keeps only the first refreshed slot of a key or switch
     /// frame valid, even if the allocator still shares its other aliases.
     pub(crate) fn invalidated_alias(&self, slot: usize) -> bool {
