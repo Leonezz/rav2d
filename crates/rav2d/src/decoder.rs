@@ -251,6 +251,7 @@ impl Decoder {
             #[cfg(feature = "block-map")]
             block_request: None,
             first_in_tu: true,
+            coded_layers: Default::default(),
             open_key: None,
             order_context: None,
             n_tc,
@@ -422,6 +423,7 @@ impl Decoder {
                 }
                 Err(_e) => {
                     self.ctx.discard_tile_groups();
+                    self.ctx.coded_layers.discard_prefix();
                     self.input.unref();
                     return Err(Rav2dError::InvalidData);
                 }
@@ -474,6 +476,7 @@ impl Decoder {
         self.ctx.refs = Default::default();
         self.ctx.frame_out.clear();
         self.ctx.first_in_tu = true;
+        self.ctx.coded_layers = Default::default();
         self.ctx.open_key = None;
 
         self.ctx.discard_tile_groups();
@@ -797,6 +800,137 @@ mod tests {
                     next.plane_rows_bytes(plane)
                         .eq(producer.plane_rows_bytes(plane))
                 );
+            }
+        }
+    }
+
+    // Repack the AVM open-key vector's first CLK with short refresh
+    // index 0 on M1. With SeqMaxMlayerCnt=1 there is no room for the
+    // mandatory SH on M0. The second version permits both layers.
+    fn layered_key(two: bool) -> Vec<u8> {
+        let mut data = vec![
+            1, 8, 22, 4, 0x80, 4, 0x80, 0x22, 0xaf, 0xff, 0x81, 0x98, 0, 0, 3, 0xee, 0xe6, 0x80,
+            0x9a, 0xbf, 0x3b, 0xbf, 0x8a, 0xca, 0xd2, 42, 0x90, 0x20, 0xe0, 0, 0x72, 0xe8, 0xf8,
+            0xa0, 0x80, 0,
+        ];
+        if two {
+            data[4] = 0x84;
+            data[7] = 0x32;
+        }
+        data.extend_from_slice(&include_bytes!("../tests/data/open-tip-sef.obu")[34..66]);
+        data
+    }
+
+    #[test]
+    fn the_sequence_header_counts_towards_the_embedded_layer_limit() {
+        let mut decoder = Decoder::open(&Settings {
+            n_threads: 1,
+            output_invisible_frames: true,
+            ..Default::default()
+        })
+        .unwrap();
+        decoder
+            .send_data(Some(Data::wrap(layered_key(false))))
+            .unwrap();
+        assert_eq!(decoder.get_picture().err(), Some(Rav2dError::InvalidData));
+        assert!(decoder.ctx.refs.iter().all(|slot| slot.p.pic.is_none()));
+        decoder
+            .send_data(Some(Data::wrap(layered_key(true))))
+            .unwrap();
+        let key = decoder.get_picture().unwrap();
+        assert_eq!(key.frame_hdr.as_ref().unwrap().mlayer_id, 1);
+        assert_eq!(key.p.w, 64);
+        assert_eq!(key.p.h, 64);
+    }
+
+    #[test]
+    fn layer_declarations_apply_to_padding_and_direct_bridges() {
+        let mut data = layered_key(false);
+        data[25] = 41;
+        data[26] = 0x10;
+        data.remove(27); // M0 CLK, max M1, only one embedded layer
+        let mut d = Decoder::open(&Settings {
+            n_threads: 1,
+            output_invisible_frames: true,
+            ..Default::default()
+        })
+        .unwrap();
+        d.send_data(Some(Data::wrap(data))).unwrap();
+        let header = d.get_picture().unwrap().frame_hdr.clone().unwrap();
+        assert_eq!(
+            d.reconstruct_bridge(0, &header, (64, 64), 1 << 1, (0, 1))
+                .err(),
+            Some(Rav2dError::InvalidData)
+        );
+        assert!(Arc::ptr_eq(
+            d.ctx.refs[0].p.frame_hdr.as_ref().unwrap(),
+            &header
+        ));
+        assert!(d.ctx.refs[1..].iter().all(|r| r.p.pic.is_none()));
+        for (byte, layer) in [
+            (0xe4, 0x20), // padding adds M1
+            (0xe5, 0),    // no T1 in this sequence
+            (0xe4, 0x3f), // global M1
+            (0xe5, 0x1f), // global T1
+            (0x88, 0),    // non-global temporal delimiter
+            (0x90, 0x1f), // global CLK
+        ] {
+            d.send_data(Some(Data::wrap(vec![3, byte, layer, 0x80])))
+                .unwrap();
+            assert_eq!(
+                d.get_picture().err(),
+                Some(Rav2dError::InvalidData),
+                "{byte:x} {layer:x}"
+            );
+        }
+        d.send_data(Some(Data::wrap(vec![3, 0xe4, 0x1f, 0x80])))
+            .unwrap();
+        assert_eq!(d.get_picture().err(), Some(Rav2dError::Again));
+        d.reconstruct_bridge(0, &header, (64, 64), 1 << 1, (0, 0))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_new_closed_key_counts_its_own_prefix_even_under_an_identical_header() {
+        let mut key = layered_key(true);
+        // Two distinct embedded IDs are allowed, up to M3.
+        key[3..25].copy_from_slice(&[
+            0x04, 0x84, 0x04, 0x80, 0x69, 0x57, 0xff, 0xc0, 0xcc, 0x00, 0x00, 0x01, 0xf7, 0x73,
+            0x40, 0x4d, 0x5f, 0x9d, 0xdf, 0xc5, 0x65, 0x69,
+        ]);
+        let mut d = Decoder::open(&Settings {
+            n_threads: 1,
+            output_invisible_frames: true,
+            ..Default::default()
+        })
+        .unwrap();
+        d.send_data(Some(Data::wrap(key.clone()))).unwrap();
+        assert_eq!(
+            d.get_picture()
+                .unwrap()
+                .frame_hdr
+                .clone()
+                .unwrap()
+                .mlayer_id,
+            1
+        );
+        key[27] = 0x60;
+        for (pad, valid) in [(0x60, true), (0x20, false), (0x60, true)] {
+            let mut packet = key.clone();
+            packet.splice(25..25, [3, 0xe4, pad, 0x80]);
+            d.send_data(Some(Data::wrap(packet))).unwrap();
+            if valid {
+                assert_eq!(
+                    d.get_picture()
+                        .unwrap()
+                        .frame_hdr
+                        .clone()
+                        .unwrap()
+                        .mlayer_id,
+                    3
+                );
+            } else {
+                assert_eq!(d.get_picture().err(), Some(Rav2dError::InvalidData));
             }
         }
     }

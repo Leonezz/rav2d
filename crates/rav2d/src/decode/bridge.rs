@@ -52,7 +52,12 @@ pub(crate) fn reconstruct(
         return Err(Rav2dError::FrameTooLarge);
     }
 
-    reconstruct_and_store(ctx, 1, None, Arc::new(hdr), FrameInput::Bridge)
+    let mut layers = ctx.coded_layers;
+    layers.observe(tlayer_id, mlayer_id)?;
+    layers.activate(seq, false)?;
+    let picture = reconstruct_and_store(ctx, 1, None, Arc::new(hdr), FrameInput::Bridge)?;
+    ctx.coded_layers = layers;
+    Ok(picture)
 }
 
 // Both submission paths create exactly the same prediction and refresh state.

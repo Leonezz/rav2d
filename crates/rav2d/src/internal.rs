@@ -427,6 +427,7 @@ pub struct DecoderContext {
     pub(crate) block_request: Option<crate::block_map::Request>,
 
     pub first_in_tu: bool,
+    pub(crate) coded_layers: CodedLayers,
     /// Reference and implicit output boundary of the open key.
     pub open_key: Option<OpenKey>,
     /// Taken by the first frame header in a projected input packet.
@@ -446,6 +447,52 @@ impl DecoderContext {
         self.n_tile_data = 0;
         self.n_tiles = 0;
         self.tile_header = None;
+    }
+}
+
+/// §6.4.1 counts distinct embedded layer IDs across all OBUs in a CVS.
+/// Until its first frame, a TU prefix might belong to a new CVS, even
+/// when the sequence header is identical.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct CodedLayers {
+    active: u8,
+    prefix: u8,
+    highest_t: u8,
+}
+
+impl CodedLayers {
+    pub fn discard_prefix(&mut self) {
+        self.prefix = 0;
+        self.highest_t = 0;
+    }
+
+    pub fn observe(&mut self, t: u8, m: u8) -> Result<(), crate::Rav2dError> {
+        self.prefix |= 1u8
+            .checked_shl(u32::from(m))
+            .ok_or(crate::Rav2dError::InvalidData)?;
+        self.highest_t = self.highest_t.max(t);
+        Ok(())
+    }
+
+    pub fn activate(
+        &mut self,
+        seq: &SequenceHeader,
+        closed: bool,
+    ) -> Result<(), crate::Rav2dError> {
+        // The sequence header always contributes M0 (§6.2.2), even if
+        // only one nonzero ID ever carries frame data.
+        let seen = self.prefix | 1 | if closed { 0 } else { self.active };
+        if self.highest_t > seq.max_tlayer_id
+            || seen.ilog2() > u32::from(seq.max_mlayer_id)
+            || seen.count_ones() > 1 + u32::from(seq.seq_max_mlayer_cnt_minus_1)
+        {
+            return Err(crate::Rav2dError::InvalidData);
+        }
+        *self = Self {
+            active: seen,
+            ..Self::default()
+        };
+        Ok(())
     }
 }
 

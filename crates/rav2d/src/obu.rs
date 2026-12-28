@@ -3046,6 +3046,8 @@ fn derive_pri_sec_ref(
     result
 }
 
+const GLOBAL_XLAYER_ID: i32 = 31;
+
 fn u32_to_obu_type(v: u32) -> Option<ObuType> {
     match v {
         1 => Some(ObuType::SeqHdr),
@@ -3101,8 +3103,10 @@ pub fn parse_obus(
     let obu_type_raw = gb.get_bits(5);
     let tlayer_id = gb.get_bits(2) as i32;
 
+    let obu_type = u32_to_obu_type(obu_type_raw);
+    let requires_global = matches!(obu_type, Some(ObuType::Td | ObuType::Msdo));
     let mut mlayer_id = 0i32;
-    let mut xlayer_id = 0i32;
+    let mut xlayer_id = if requires_global { GLOBAL_XLAYER_ID } else { 0 };
     if has_extension {
         mlayer_id = gb.get_bits(3) as i32;
         xlayer_id = gb.get_bits(5) as i32;
@@ -3112,8 +3116,25 @@ pub fn parse_obus(
         return Err(Rav2dError::InvalidData);
     }
 
-    let obu_type = u32_to_obu_type(obu_type_raw);
-    if matches!(obu_type, Some(ObuType::SeqHdr | ObuType::Td)) && (tlayer_id != 0 || mlayer_id != 0)
+    // §6.2.2. Validate the scope before skipping any OBU or recording
+    // its layer. A global OBU never consumes a local layer ID.
+    let global = xlayer_id == GLOBAL_XLAYER_ID;
+    let base_only = matches!(
+        obu_type,
+        Some(ObuType::LayerCfgRec | ObuType::AtlasSeg | ObuType::OpPtSet)
+    );
+    let permits_global = requires_global
+        || base_only
+        || matches!(
+            obu_type,
+            Some(
+                ObuType::BufRmTiming | ObuType::Metadata | ObuType::MetadataGrp | ObuType::Padding
+            )
+        );
+    if (requires_global && !global)
+        || (global && !permits_global)
+        || ((global || base_only || obu_type == Some(ObuType::SeqHdr))
+            && (tlayer_id != 0 || mlayer_id != 0))
     {
         return Err(Rav2dError::InvalidData);
     }
@@ -3128,6 +3149,19 @@ pub fn parse_obus(
         && c.operating_point_idc != 0
     {
         return Ok(total_consumed);
+    }
+
+    // Stage this OBU's ID until validation succeeds. A leading prefix
+    // cannot yet tell us whether the old layer set still counts.
+    let mut layers = c.coded_layers;
+    if !global {
+        layers.observe(tlayer_id as u8, mlayer_id as u8)?;
+        if !c.first_in_tu
+            && obu_type != Some(ObuType::SeqHdr)
+            && let Some(seq) = &c.seq_hdr
+        {
+            layers.activate(seq, false)?;
+        }
     }
 
     match obu_type {
@@ -3177,6 +3211,9 @@ pub fn parse_obus(
         ) => {
             let obu_type = obu_type.unwrap();
             let seqhdr = c.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?.clone();
+            if c.first_in_tu {
+                layers.activate(&seqhdr, obu_type == ObuType::ClosedLoopKf)?;
+            }
 
             // AV2 §5.2.1: leading and regular SEF/TIP carry a frame
             // header and trailing bits without any tile-group prefix.
@@ -3422,6 +3459,11 @@ pub fn parse_obus(
         }
     }
 
+    // Continuation headers must repeat the same layer IDs. Commit the
+    // picture's ID only once its last tile has been accepted.
+    if c.frame_hdr.is_none() {
+        c.coded_layers = layers;
+    }
     Ok(total_consumed)
 }
 
@@ -4790,6 +4832,7 @@ mod tests {
             #[cfg(feature = "block-map")]
             block_request: None,
             first_in_tu: true,
+            coded_layers: Default::default(),
             open_key: None,
             order_context: None,
             n_tc: 1,
