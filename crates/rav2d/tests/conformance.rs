@@ -3221,3 +3221,69 @@ fn bru_continuations_keep_the_first_header_and_all_activation_bits() {
         .unwrap();
     assert!(matches!(d.get_picture(), Err(Rav2dError::InvalidData)));
 }
+
+// AVM v1.0.0, I420 128x96, unfiltered constant input 50/78/106, same
+// encoding options as bru-inactive above. Keep the first coded tile and
+// signal six whole-frame updates of slot 0 with an explicit one-slot list.
+// Other aliases of the key remain in the DPB. The oracle is avmdec
+// --rawvideo --threads=1 --output-bit-depth=8 --skip-film-grain.
+#[test]
+fn bru_order_wraps_with_stale_slots_and_restarts_at_a_new_key() {
+    use rav2d::{Data, Decoder, Rav2dError, Settings};
+    let narrow = std::fs::read(data("bru-order.obu")).unwrap();
+    let wide = std::fs::read(data("bru-order-16.obu")).unwrap();
+    let mut dec = Decoder::open(&Settings {
+        n_threads: 1,
+        run_decode: true,
+        apply_grain: false,
+        ..Default::default()
+    })
+    .unwrap();
+    dec.send_data(Some(Data::wrap(narrow[..63].to_vec())))
+        .unwrap();
+    for _ in 0..3 {
+        dec.get_picture().unwrap();
+    }
+    // Hint 119 follows 120. The update must fail without replacing the DPB.
+    for _ in 0..2 {
+        dec.send_data(Some(Data::wrap(vec![
+            1, 8, 5, 0x1c, 0xfb, 0xb9, 0x12, 0x38,
+        ])))
+        .unwrap();
+        assert!(matches!(dec.get_picture(), Err(Rav2dError::InvalidData)));
+    }
+    dec.send_data(Some(Data::wrap(narrow[63..71].to_vec())))
+        .unwrap();
+    assert_eq!(
+        dec.get_picture()
+            .unwrap()
+            .frame_hdr
+            .as_ref()
+            .unwrap()
+            .frame_offset,
+        2
+    );
+    dec.flush();
+    for (bytes, bits, orders) in [
+        (&narrow, 7, [0, 60, 120, 130, 190, 250, 260]),
+        (&wide, 16, [65436, 65524, 65612, 65700, 65788, 65876, 65964]),
+        (&narrow, 7, [0, 60, 120, 130, 190, 250, 260]),
+    ] {
+        dec.send_data(Some(Data::wrap(bytes.clone()))).unwrap();
+        let mut output = Md5::new();
+        for (i, order) in orders.into_iter().enumerate() {
+            let pic = dec.get_picture().unwrap();
+            let hdr = pic.frame_hdr.as_ref().unwrap();
+            assert_eq!(pic.seq_hdr.as_ref().unwrap().order_hint_n_bits, bits);
+            assert_eq!(hdr.frame_offset, (order & ((1 << bits) - 1)) as u8);
+            assert_eq!(hdr.bru.is_some(), i != 0);
+            let frame = rav2d_picture_planes(&pic);
+            assert_eq!((frame.w, frame.h, frame.bpc, frame.layout), (128, 96, 8, 1));
+            for plane in &frame.planes {
+                output.update(plane);
+            }
+        }
+        assert!(matches!(dec.get_picture(), Err(Rav2dError::Again)));
+        assert_eq!(output.finish(), "56631d751156e69e30ef4cbd334235ad");
+    }
+}

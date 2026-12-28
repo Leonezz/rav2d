@@ -300,6 +300,8 @@ pub struct FrameContext {
 pub struct ThreadPicture {
     pub visible: bool,
     pub showable: bool,
+    /// Expanded order committed alongside decoded pixels in BRU sequences.
+    pub display_order_hint: u32,
     pub frame_hdr: Option<Arc<FrameHeader>>,
     pub progress: [Arc<AtomicU32>; 2],
     /// Shared decoded picture pixels. Set when this slot references a fully
@@ -365,6 +367,7 @@ pub struct CdfThreadContext {
 /// Original, unaligned frame header retained only while more groups follow.
 /// The first bit of payload is is_first_tile_group, outside the copy.
 pub(crate) struct TileHeader {
+    pub display_order_hint: u32,
     pub kind: crate::headers::ObuType,
     pub payload: Vec<u8>,
     pub bits: u32,

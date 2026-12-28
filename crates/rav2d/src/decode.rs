@@ -4375,6 +4375,7 @@ fn global_warp_allowed(header: &FrameHeader, index: usize) -> bool {
 pub fn submit_frame(
     c: &mut crate::internal::DecoderContext,
     n_tc: i32,
+    display_order_hint: u32,
     user_qm: Option<std::sync::Arc<crate::quantizer::UserMatrices>>,
 ) -> Result<(), ()> {
     use crate::headers::PixelLayout;
@@ -4733,6 +4734,7 @@ pub fn submit_frame(
         if refresh & (1 << i) != 0 {
             c.refs[i].p.pic = Some(shared.clone());
             c.refs[i].p.frame_hdr = Some(frame_hdr.clone());
+            c.refs[i].p.display_order_hint = display_order_hint;
             c.refs[i].p.showable = frame_hdr.show_immediate == 0;
             c.refs[i].cdf = out_cdf_for_refs.clone();
             c.refs[i].segmap = if frame_hdr.segmentation.update_map != 0 {

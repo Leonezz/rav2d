@@ -867,6 +867,47 @@ fn tip_quantization(a: &FhQuant, b: &FhQuant) -> FhQuant {
     }
 }
 
+/// §5.18.2 expands the full 1–16 bit value relative to showable pictures
+/// accessible to this layer. The BRU constraint instead compares *every*
+/// valid slot, even a hidden picture or one outside the reference list.
+/// The low byte used by motion prediction cannot distinguish old slots.
+fn bru_display_order(
+    seq: &SequenceHeader,
+    refs: &[RefState; NUM_REF_FRAMES],
+    kind: ObuType,
+    hdr: &FrameHeader,
+    low: u32,
+) -> Result<u32> {
+    const DISPLAY_ORDER_HINT_BITS: u32 = 30;
+    if hdr.bru.is_some() && (seq.mlayer_dependency_present || seq.tlayer_dependency_present) {
+        // The native sequence reader only supports default dependency maps.
+        return Err(Rav2dError::InvalidData);
+    }
+    let mut showable = 0;
+    let mut latest = 0;
+    for state in &refs[..usize::from(seq.ref_frames)] {
+        let Some(other) = &state.p.frame_hdr else {
+            continue;
+        };
+        latest = latest.max(state.p.display_order_hint);
+        if other.tlayer_id <= hdr.tlayer_id
+            && other.mlayer_id <= hdr.mlayer_id
+            && (other.show_immediate != 0 || other.show_implicit != 0)
+        {
+            showable = showable.max(state.p.display_order_hint);
+        }
+    }
+    let period = 1u32 << seq.order_hint_n_bits;
+    let mut order = low;
+    if kind != ObuType::ClosedLoopKf && showable >= low + period / 2 {
+        order += ((showable - low - period / 2) / period + 1) * period;
+    }
+    if order >= 1 << (DISPLAY_ORDER_HINT_BITS - 1) || (hdr.bru.is_some() && order < latest) {
+        return Err(Rav2dError::InvalidData);
+    }
+    Ok(order)
+}
+
 /// §5.18.2 and §6.17. Resolve the update against the final prediction list,
 /// after the frame dimensions have been decoded.
 fn parse_bru(
@@ -894,16 +935,8 @@ fn parse_bru(
         .as_ref()
         .ok_or(Rav2dError::InvalidData)?;
     if (src.width, src.height) != (hdr.width, hdr.height)
+        || slot as u8 >= seq.ref_frames
         || hdr.refresh_frame_flags & (1 << slot) == 0
-        || refs[..usize::from(seq.ref_frames)].iter().any(|state| {
-            state.p.frame_hdr.as_ref().is_some_and(|other| {
-                get_poc_diff(
-                    i32::from(seq.order_hint_n_bits),
-                    i32::from(hdr.frame_offset),
-                    i32::from(other.frame_offset),
-                ) < 0
-            })
-        })
     {
         return Err(Rav2dError::InvalidData);
     }
@@ -945,7 +978,7 @@ pub fn parse_frame_hdr(
     multi_frame_hdr_seq_ids: &[Option<u8>; MAX_MFH_NUM],
     obu_type: ObuType,
     gb: &mut GetBits,
-) -> Result<FrameHeader> {
+) -> Result<(FrameHeader, u32)> {
     use crate::levels::MotionMode;
     use crate::tables::{
         CCSO_QUANT_SZ, DEFAULT_WM_PARAMS, NS_WIENER_COEF_RANGE_UV, NS_WIENER_COEF_RANGE_Y,
@@ -953,6 +986,7 @@ pub fn parse_frame_hdr(
     };
 
     let mut hdr = FrameHeader::default();
+    let mut order_hint_lsbs = 0;
 
     // A frame either names a multi-frame header, which carries the sequence
     // header id, or codes that id itself (dav2d a0c3271a).
@@ -1011,7 +1045,7 @@ pub fn parse_frame_hdr(
                 hdr.film_grain.seed = gb.get_bits(16);
             }
         }
-        return Ok(hdr);
+        return Ok((hdr, 0));
     }
 
     if seqhdr.reduced_still_picture_header {
@@ -1066,7 +1100,8 @@ pub fn parse_frame_hdr(
         } else {
             gb.get_bit() as u8
         };
-        hdr.frame_offset = gb.get_bits(seqhdr.order_hint_n_bits as i32) as u8;
+        order_hint_lsbs = gb.get_bits(seqhdr.order_hint_n_bits as i32);
+        hdr.frame_offset = order_hint_lsbs as u8;
         if hdr.frame_type == FrameType::Inter {
             hdr.primary_ref_signaled = gb.get_bit() as u8;
             if obu_type != ObuType::LeadingTip && obu_type != ObuType::Tip {
@@ -2083,7 +2118,7 @@ pub fn parse_frame_hdr(
         }
     }
 
-    Ok(hdr)
+    Ok((hdr, order_hint_lsbs))
 }
 
 pub fn parse_tile_hdr(hdr: &FrameHeader, tile: &mut crate::internal::TileGroup, gb: &mut GetBits) {
@@ -2817,6 +2852,7 @@ pub fn parse_obus(
     }
 
     let obu_type = u32_to_obu_type(obu_type_raw);
+    let mut display_order_hint = 0;
     if c.n_tiles != 0 && matches!(obu_type, Some(ObuType::SeqHdr | ObuType::Td)) {
         return Err(Rav2dError::InvalidData);
     }
@@ -2892,7 +2928,7 @@ pub fn parse_obus(
             }
             let header_start = gb.pos();
             if first_tile {
-                let mut hdr = parse_frame_hdr(
+                let (mut hdr, order_hint_lsbs) = parse_frame_hdr(
                     &seqhdr,
                     &c.refs,
                     &c.multi_frame_hdr_seq_ids,
@@ -2902,11 +2938,16 @@ pub fn parse_obus(
                 hdr.tlayer_id = tlayer_id as u8;
                 hdr.mlayer_id = mlayer_id as u8;
                 hdr.xlayer_id = xlayer_id as u8;
+                if seqhdr.bru && hdr.show_existing_frame == 0 {
+                    display_order_hint =
+                        bru_display_order(&seqhdr, &c.refs, obu_type, &hdr, order_hint_lsbs)?;
+                }
                 c.frame_hdr = Some(Arc::new(hdr));
                 c.tile.clear();
                 c.n_tile_data = 0;
             } else {
                 let original = c.tile_header.as_ref().ok_or(Rav2dError::InvalidData)?;
+                display_order_hint = original.display_order_hint;
                 let hdr = c.frame_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
                 if original.kind != obu_type
                     || i32::from(hdr.tlayer_id) != tlayer_id
@@ -2995,6 +3036,7 @@ pub fn parse_obus(
                 c.n_tiles = tg.end + 1;
                 if first_tile && c.n_tiles < count {
                     c.tile_header = Some(crate::internal::TileHeader {
+                        display_order_hint,
                         kind: obu_type,
                         payload: body[payload_start..header_end.div_ceil(8) as usize].to_vec(),
                         bits: header_end - header_start,
@@ -3122,8 +3164,13 @@ pub fn parse_obus(
                 // (`if ((res = dav2d_submit_frame(c)) < 0) return res;`,
                 // obu.c:2774).
                 if c.run_decode
-                    && crate::decode::submit_frame(c, c.n_tc.max(1) as i32, user_qm.cloned())
-                        .is_err()
+                    && crate::decode::submit_frame(
+                        c,
+                        c.n_tc.max(1) as i32,
+                        display_order_hint,
+                        user_qm.cloned(),
+                    )
+                    .is_err()
                 {
                     if env_flag!("RAV2D_TRACE_ERR") {
                         eprintln!("TRACE_ERR: submit_frame failed");
@@ -3182,6 +3229,100 @@ mod tests {
         assert_eq!(tile_log2(64, 128), 1);
         assert_eq!(tile_log2(64, 256), 2);
         assert_eq!(tile_log2(1, 4), 2);
+    }
+
+    #[test]
+    fn bru_order_expands_at_half_range_and_obeys_the_display_limit() {
+        let mut seq = SequenceHeader {
+            ref_frames: 2,
+            ..Default::default()
+        };
+        let mut refs = default_refs();
+        let mut hdr = FrameHeader {
+            show_immediate: 1,
+            ..Default::default()
+        };
+        refs[0].p.frame_hdr = Some(Arc::new(hdr.clone()));
+        for bits in 1..=16 {
+            seq.order_hint_n_bits = bits;
+            let period = 1 << bits;
+            for (anchor, expected) in [
+                (period / 2 - 1, 0),
+                (period / 2, period),
+                (period + period / 2, 2 * period),
+            ] {
+                refs[0].p.display_order_hint = anchor;
+                assert_eq!(
+                    bru_display_order(&seq, &refs, ObuType::TileGrp, &hdr, 0).unwrap(),
+                    expected
+                );
+                assert_eq!(
+                    bru_display_order(&seq, &refs, ObuType::ClosedLoopKf, &hdr, 0).unwrap(),
+                    0
+                );
+            }
+        }
+        refs[0].p.display_order_hint = (1 << 29) - 1;
+        assert!(bru_display_order(&seq, &refs, ObuType::TileGrp, &hdr, 0).is_err());
+        hdr.bru = Some(FhBru {
+            reference: 0,
+            inactive: true,
+            tile_active: vec![],
+        });
+        assert_eq!(
+            bru_display_order(&seq, &refs, ObuType::TileGrp, &hdr, 65535).unwrap(),
+            (1 << 29) - 1
+        );
+    }
+
+    #[test]
+    fn bru_future_slot_is_checked_even_if_it_cannot_anchor_the_wrap() {
+        let mut seq = SequenceHeader {
+            ref_frames: 2,
+            order_hint_n_bits: 7,
+            ..Default::default()
+        };
+        let mut refs = default_refs();
+        let hdr = FrameHeader {
+            bru: Some(FhBru {
+                reference: 0,
+                inactive: true,
+                tile_active: vec![],
+            }),
+            show_immediate: 1,
+            ..Default::default()
+        };
+        refs[0].p.frame_hdr = Some(Arc::new(hdr.clone()));
+        refs[0].p.display_order_hint = 1;
+        refs[1].p.display_order_hint = 127;
+        for (m, t, immediate, implicit, accepted) in [
+            (0, 0, 0, 0, false),
+            (1, 0, 1, 0, false),
+            (0, 1, 0, 1, false),
+            (0, 0, 1, 0, true),
+            (0, 0, 0, 1, true),
+        ] {
+            refs[1].p.frame_hdr = Some(Arc::new(FrameHeader {
+                mlayer_id: m,
+                tlayer_id: t,
+                show_immediate: immediate,
+                show_implicit: implicit,
+                ..Default::default()
+            }));
+            let order = bru_display_order(&seq, &refs, ObuType::TileGrp, &hdr, 1);
+            if accepted {
+                assert_eq!(order.unwrap(), 129);
+            } else {
+                assert!(order.is_err());
+            }
+        }
+        refs[1].p.frame_hdr = None;
+        assert_eq!(
+            bru_display_order(&seq, &refs, ObuType::TileGrp, &hdr, 1).unwrap(),
+            1
+        );
+        seq.tlayer_dependency_present = true;
+        assert!(bru_display_order(&seq, &refs, ObuType::TileGrp, &hdr, 1).is_err());
     }
 
     #[test]
@@ -3929,7 +4070,8 @@ mod tests {
         let refs = default_refs();
         for kind in [ObuType::LeadingSef, ObuType::Sef] {
             let mut gb = GetBits::new(&data);
-            let hdr = parse_frame_hdr(&seqhdr, &refs, &Default::default(), kind, &mut gb).unwrap();
+            let (hdr, _) =
+                parse_frame_hdr(&seqhdr, &refs, &Default::default(), kind, &mut gb).unwrap();
             assert_eq!(hdr.show_existing_frame, 1);
             assert_eq!(hdr.existing_frame_idx, 0);
         }
@@ -3955,7 +4097,7 @@ mod tests {
         // 0b11_000_0_10 0b1... = 0xC2, 0x80
         let data = [0xC2, 0x80];
         let mut gb = GetBits::new(&data);
-        let hdr =
+        let (hdr, _) =
             parse_frame_hdr(&seqhdr, &refs, &Default::default(), ObuType::Sef, &mut gb).unwrap();
         assert_eq!(hdr.existing_frame_idx, 0);
 
