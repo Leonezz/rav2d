@@ -2628,46 +2628,127 @@ fn first_hbd_divergence(r: &FramePlanes, g: &FramePlanes) -> Option<(usize, usiz
     None
 }
 
-/// Scaled reference motion compensation gate. `resize-10bit-superres.obu` codes
-/// a 128x128 keyframe then a run of 64x64 inter frames that reference it, so
-/// every inter block motion-compensates from a larger reference through the
-/// scaled-MC path (svc scale/step != 0). Single-reference prediction only:
-/// no vector yet takes a compound or TIP prediction from a scaled reference.
+/// AV2 §§7.13.3.14, 7.13.3.20 require extended warp on scaled references.
+/// dav2d fddbc1b's warp_affine (src/recon_tmpl.c) selects its ordinary 8x8
+/// affine kernel by size and shear alone. Its ext_warp fallback also assumes
+/// unscaled coordinates and clips to the current picture's dimensions.
+/// Its first difference here is coding picture 2, Y[1] = 115 instead of 117.
+///
+/// Both oracles use AVM v1.0.0 (966a7d7c), with the displayed MD5 taken from
+/// the unmodified decoder: `avmdec --codec=av2 --i420 --threads=1
+/// --output-bit-depth=10 -o out.yuv resize-10bit-superres.obu`.
+///
+/// For the unfiltered Y/U/V MD5s, instrument av2_decode_tg_tiles_and_wrapup
+/// in av2/decoder/decodeframe.c. Just before deblocking, hash each plane of
+/// `cm->cur_frame->buf` in coding order, using cropped rows of little-endian
+/// u16 samples without stride padding. Bypass all in-loop filters up to
+/// `if (!pbi->dcb.corrupted)` so references also stay unfiltered.
 #[test]
 fn bit_exact_scaled_ref_sweep() {
+    const UNFILTERED: [[&str; 3]; 11] = [
+        [
+            "0c2ca0d6a8c896dc0f937d302761516b",
+            "940ba8b2e2e8cbee828087a63a3101d3",
+            "0393f2c3990330e82198d3df4177344c",
+        ],
+        [
+            "a25aee43d39e650c49b13d81d5e04b52",
+            "37dd3536712dd5beb31934bb68b9d672",
+            "fa44b98dfee6fe9f1b85b16644cf954a",
+        ],
+        [
+            "ba138a70f3817fbc8fa0df49380cba14",
+            "00fd660af73b9e83b5fb7725131bceaa",
+            "95e8f2f7edbe0ef42fae0e1c21885a95",
+        ],
+        [
+            "5e9dd8d089b13dcd411a120a4906aa94",
+            "f6c5eadeba4612b4606c98c146e3de74",
+            "82bdd1ddb295646739d166414653655d",
+        ],
+        [
+            "008baa8d8d49446102b0e4622ec37c77",
+            "00fd660af73b9e83b5fb7725131bceaa",
+            "95e8f2f7edbe0ef42fae0e1c21885a95",
+        ],
+        [
+            "1eb260cd95352aab960245a8d85f4ee5",
+            "8edcf06c5906622bbd0f0c55578b61b2",
+            "9840e16ea7f4c7f815dd393e25a36bf0",
+        ],
+        [
+            "025b6a5985ab66b0cb559611ad08ae52",
+            "8de047b24a478924bf50b7d4fe2221d6",
+            "b83a4bfa64ccc19bb5e8c056c5a536c4",
+        ],
+        [
+            "a19e7e28cdb794bb2e9fe22b0e3bc38f",
+            "4e1ecbc09ff4eea52f95d5c65a0a13d0",
+            "f17f903355946349b9e9e9f3995b58a2",
+        ],
+        [
+            "c2834c24c348f4768817822767395c97",
+            "1f67c3ed1063514bdf1b893385018ef3",
+            "e4d8fc914bb19cd66438f875f7d4dbd0",
+        ],
+        [
+            "2c9a3daeeb2dc821e52f7dc6ccd83f06",
+            "fa1fdf76e8c41241e2d4e15a7a275e16",
+            "b3d9f338f5fe42189a0ac2f27e7ab75b",
+        ],
+        [
+            "9891e936a5f0a12390c486f9e5a2cd82",
+            "2af79bcd77d2634a830a0162b95fb2e1",
+            "e70b9872e9bdb9884bf2057c66b40630",
+        ],
+    ];
+    const DISPLAYED: &str = "1453479ace82d13c68801fd528d76dca";
     let path = data("resize-10bit-superres.obu");
-    if !path.exists() {
-        eprintln!("skip: {path:?} not found");
-        return;
+    let check_layout = |i: usize, frame: &FramePlanes, side: i32| {
+        assert_eq!(
+            (frame.w, frame.h, frame.bpc, frame.layout),
+            (side, side, 10, rav2d::PixelLayout::I420 as i32),
+            "frame {i}"
+        );
+        let y = (side * side) as usize * 2;
+        assert_eq!(
+            frame.planes.each_ref().map(Vec::len),
+            [y, y / 4, y / 4],
+            "frame {i}"
+        );
+    };
+
+    let coded = rav2d_decode(&path);
+    assert_eq!(coded.len(), UNFILTERED.len() + 1);
+    for (i, (frame, expected)) in coded.iter().zip(UNFILTERED).enumerate() {
+        check_layout(i, frame, if i == 0 { 128 } else { 64 });
+        for (pl, (plane, digest)) in frame.planes.iter().zip(expected).enumerate() {
+            let mut hash = Md5::new();
+            hash.update(plane);
+            assert_eq!(hash.finish(), digest, "coding picture {i}, plane {pl}");
+        }
     }
-    let reference = dav2d_decode_invisible(&path);
-    let got = rav2d_decode(&path);
-    assert!(!reference.is_empty(), "dav2d produced no frames");
+
+    // Coding picture 2 has display hint 9 and implicit_output_picture=1.
+    // Draining emits it again after hint 8. There is no explicit SEF OBU.
+    let deferred = &coded[UNFILTERED.len()];
+    check_layout(UNFILTERED.len(), deferred, 64);
     assert_eq!(
-        got.len(),
-        reference.len(),
-        "frame count mismatch (dav2d={}, rav2d={})",
-        reference.len(),
-        got.len()
+        first_hbd_divergence(&coded[2], deferred),
+        None,
+        "drain must show coding picture 2"
     );
-    let mut all = Vec::new();
-    for (fi, (r, g)) in reference.iter().zip(got.iter()).enumerate() {
-        if (r.w, r.h) != (g.w, g.h) {
-            all.push(format!(
-                "frame {fi}: dims {}x{} vs {}x{}",
-                r.w, r.h, g.w, g.h
-            ));
-            continue;
-        }
-        if let Some((pl, idx, rv, gv)) = first_hbd_divergence(r, g) {
-            all.push(format!(
-                "frame {fi}: first diff plane {pl} sample {idx} dav2d={rv} rav2d={gv}"
-            ));
+
+    let displayed = rav2d_decode_display(&path);
+    assert_eq!(displayed.len(), 10);
+    let mut output = Md5::new();
+    for (i, frame) in displayed.iter().enumerate() {
+        check_layout(i, frame, 64);
+        for plane in &frame.planes {
+            output.update(plane);
         }
     }
-    if !all.is_empty() {
-        panic!("scaled-ref sweep not bit-exact:\n  {}", all.join("\n  "));
-    }
+    assert_eq!(output.finish(), DISPLAYED, "filtered display order");
 }
 
 /// Bit-exact reconstruction for 10-bit (HBD) streams. Decodes the locally-staged

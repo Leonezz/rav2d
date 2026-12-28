@@ -4301,7 +4301,7 @@ pub fn decode_frame(
     Ok(())
 }
 
-/// AV2 §7.13.3.16. A scaled reference still uses the global warp matrix.
+/// AV2 §§7.13.3.14, 7.13.3.20. A scaled reference still uses the global warp matrix.
 /// Its scale selects the extended filter at prediction time.
 fn global_warp_allowed(header: &FrameHeader, index: usize) -> bool {
     let mut gm = header.gmv.m[index];
