@@ -6744,10 +6744,18 @@ fn decode_b<BD: crate::pixel::BitDepth>(
     // Inter mode path
     let mut mvprec_def = 1u8;
     if let Some(reference) = bru_copy {
+        // §§5.20.5.2, 8.3.2: integer precision, use_most_probable_precision
+        // clear. The neighbour cache stores that flag in bit 0 and
+        // MvPrecision < FrameMvPrecision in bit 1.
+        const MV_PRECISION_ONE_PEL: i8 = 3;
+        const CWP_EQUAL: i8 = 8;
+        mvprec_def = u8::from(fi.mv_precision != 0) << 1;
         b.ref_pair = RefPair { r: [reference, -1] };
         b.data.inter = crate::levels::Av2BlockInter {
             inter_mode: InterPredMode::NewMv as u8,
             filter: crate::headers::FilterMode::Sharp8Tap as u8,
+            mv_prec: MV_PRECISION_ONE_PEL,
+            cwp_idx: CWP_EQUAL,
             ..Default::default()
         };
     } else if b.is_intra == 0 && !intrabc {

@@ -3115,21 +3115,43 @@ fn bit_exact_bru_inactive_and_following_inter() {
 // The latter stream adds --tile-rows=1 --num-tile-groups=2.
 #[test]
 fn bit_exact_bru_partial_updates() {
-    for (name, size, md5) in [
+    for (name, size, count, md5) in [
         (
             "bru-tiles-10bit.obu",
             (320, 128, 10, 1),
+            6,
             "ca4f28c1eba7c5da661a0dab25d4a2e2",
         ),
         (
             "bru-groups.obu",
             (256, 256, 8, 1),
+            6,
             "492dd16c79118983e26d470920baa6df",
+        ),
+        // A NEWMV at the left edge of the active SB reads the precision
+        // context of a support SB. Same flat I420 background as above,
+        // one tile, --enable-flex-mvres=1 --enable-adaptive-mvd=0.
+        // Relative to x0, add the pattern at x = X - x0 + displacement
+        // for X >= x0 and 0 <= x < 64. Y is the luma row. Displacements
+        // are 0, 0, 0, 7, 10. Scale to bit depth after adding the pattern.
+        // 8-bit: x0=64, (x*Y/64 + 2*x + Y) % 106, --qp=118 --cpu-used=4.
+        (
+            "bru-motion-8bit.obu",
+            (192, 64, 8, 1),
+            5,
+            "65e52b36877a6788bb1d4ffae4679f31",
+        ),
+        // 10-bit: x0=128, 2*((7*x + 15*Y) % 53), --qp=126 --cpu-used=8.
+        (
+            "bru-motion-10bit.obu",
+            (256, 64, 10, 1),
+            5,
+            "b00326845c1ce67654ed58ca603719ab",
         ),
     ] {
         for threads in [1, 4] {
             let frames = rav2d_decode_threads(&data(name), threads, false);
-            assert_eq!(frames.len(), 6);
+            assert_eq!(frames.len(), count, "{name} at {threads} thread(s)");
             let mut output = Md5::new();
             for frame in &frames {
                 assert_eq!((frame.w, frame.h, frame.bpc, frame.layout), size);
