@@ -9349,6 +9349,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             *tile,
             inferred,
             coded_compound_mode,
+            lbs == cbs && (bx, by) == (cbx, cby),
         );
     }
     Ok(b)
@@ -15547,6 +15548,23 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 iiblend_chroma_8bpc(
                     recon, &b, pl, dst_off, uv_stride, cbw4, cbh4, cby, cbx, ii_ss_bs, fi,
                 );
+            }
+        } else {
+            // Exclude the shared small-block path: it uses the spatial
+            // reference grid, not necessarily this luma leaf's own MV.
+            #[cfg(feature = "block-map")]
+            if let Some((capture, _)) = &mut recon.capture
+                && has_luma
+                && do_chroma_mc
+                && !sub8x8
+                && !chroma_bawp
+                && !warp_block
+                && motion_mode == MotionMode::Translation as u8
+                && refp.data[1].is_some()
+                && refp.data[2].is_some()
+                && recon.coef_source != CoefSource::Consume
+            {
+                capture.plain_chroma();
             }
         }
 

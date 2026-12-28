@@ -1,9 +1,10 @@
 //! Optional luma coding blocks observed while decoding one picture.
 //!
-//! Coordinates are luma samples in the coded picture, before any crop. A leaf
-//! can extend into padding. No bitstream ranges are assigned to spatial leaves.
+//! Blocks use coded luma coordinates before any crop. Sample reads use the
+//! chosen plane's grid. A leaf can extend into padding. No bitstream ranges
+//! are assigned to spatial leaves.
 
-use crate::headers::{FrameHeader, MAX_SEGMENTS, REFS_PER_FRAME, SequenceHeader};
+use crate::headers::{FrameHeader, MAX_SEGMENTS, PixelLayout, REFS_PER_FRAME, SequenceHeader};
 use crate::internal::FrameContext;
 use crate::levels::{
     Av2Block, CompInterPredMode, CompInterType, INVALID_MV, InterPredMode, MotionMode, TIP_FRAME,
@@ -19,9 +20,9 @@ pub struct Translation {
     pub dy_8: i32,
 }
 
-/// The source sample of a single-reference, integer-pel luma prediction.
+/// The source sample of a single-reference integer-pel prediction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IntegerLuma {
+pub struct IntegerSample {
     /// Coded reference coordinates. The decoded 8-aligned overhang belongs
     /// to the reference even if it is unavailable in a cropped output.
     pub at: (u32, u32),
@@ -109,6 +110,13 @@ struct Storage {
     blocks: Vec<Block>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Chroma {
+    ss_hor: u8,
+    ss_ver: u8,
+    unfiltered: [bool; 2],
+}
+
 /// A complete map. Cloning shares the index and block storage.
 #[derive(Clone, PartialEq, Eq)]
 pub struct BlockMap {
@@ -116,6 +124,7 @@ pub struct BlockMap {
     pub coded_height: u32,
     /// Superblock side length in luma samples.
     pub sb_size: u32,
+    chroma: Option<Chroma>,
     storage: Arc<Storage>,
 }
 
@@ -132,10 +141,11 @@ impl fmt::Debug for BlockMap {
 
 const FIXED_BYTES: usize = size_of::<Storage>() + 2 * size_of::<usize>();
 const EMPTY: u32 = u32::MAX;
-// AV2 picture dimensions leave a spare bit in each 4x4 cell address.
+// AV2 picture dimensions leave spare bits in each 4x4 cell address.
 // Keep the evidence in the existing index, without growing public leaves.
 const PLAIN_LUMA: u32 = 1 << 31;
-const INDEX_MASK: u32 = !PLAIN_LUMA;
+const PLAIN_CHROMA: u32 = 1 << 30;
+const INDEX_MASK: u32 = !(PLAIN_LUMA | PLAIN_CHROMA);
 
 impl BlockMap {
     /// Leaves in decode order, with no duplicate chroma or reconstruction pass.
@@ -159,31 +169,49 @@ impl BlockMap {
         Some((address, self.blocks().get((address & INDEX_MASK) as usize)?))
     }
 
-    /// Return the single luma read at an 8- or 10-bit coded output position
-    /// when the decoder used unscaled translation without residuals, blending,
-    /// luma loop filters or output grain. The first reference of [`Self::at`]
-    /// identifies the local reference and its pre-refresh buffer slot.
-    /// No prediction is inferred from equal sample values.
-    pub fn integer_luma_at(&self, x: u32, y: u32) -> Option<IntegerLuma> {
-        let (address, block) = self.entry(x, y)?;
-        if address & PLAIN_LUMA == 0 {
+    /// Return the owning luma leaf and a single unscaled, unweighted
+    /// translation read without residuals, loop filtering or output grain.
+    /// Inputs and returned coordinates use coded plane samples (0 = Y,
+    /// 1 = Cb, 2 = Cr). The leaf's MV is still in eighths of a luma sample.
+    /// Requires an 8- or 10-bit reconstruction. A chroma block shared across
+    /// different luma leaves has no single owner and is not reported.
+    pub fn integer_sample_at(
+        &self,
+        plane: usize,
+        x: u32,
+        y: u32,
+    ) -> Option<(&Block, IntegerSample)> {
+        let (sx, sy, flag) = if plane == 0 {
+            (0, 0, PLAIN_LUMA)
+        } else {
+            let c = self.chroma?;
+            if !*c.unfiltered.get(plane - 1)? {
+                return None;
+            }
+            (i32::from(c.ss_hor), i32::from(c.ss_ver), PLAIN_CHROMA)
+        };
+        let (address, block) = self.entry(x.checked_mul(1 << sx)?, y.checked_mul(1 << sy)?)?;
+        if address & flag == 0 {
             return None;
         }
         let mv = block.references[0]?.translation?;
-        let (dx, mx) = crate::decode::unscaled_axis(x as i32, mv.dx_8, 0);
-        let (dy, my) = crate::decode::unscaled_axis(y as i32, mv.dy_8, 0);
+        let (dx, mx) = crate::decode::unscaled_axis(x as i32, mv.dx_8, sx);
+        let (dy, my) = crate::decode::unscaled_axis(y as i32, mv.dy_8, sy);
         if mx != 0 || my != 0 {
             return None;
         }
         // The index spans exactly fc.bw * fc.bh, including padding.
         let width = self.storage.stride;
         let height = self.storage.cells.len() / width;
-        let u = crate::decode::emulated_axis(dx, 4 * width) as u32;
-        let v = crate::decode::emulated_axis(dy, 4 * height) as u32;
-        Some(IntegerLuma {
-            at: (u, v),
-            extended_from: ((u as i32, v as i32) != (dx, dy)).then_some((dx, dy)),
-        })
+        let u = crate::decode::emulated_axis(dx, (4 * width) >> sx) as u32;
+        let v = crate::decode::emulated_axis(dy, (4 * height) >> sy) as u32;
+        Some((
+            block,
+            IntegerSample {
+                at: (u, v),
+                extended_from: ((u as i32, v as i32) != (dx, dy)).then_some((dx, dy)),
+            },
+        ))
     }
 
     /// Shared allocation in bytes, including both vector capacities and Arc
@@ -208,7 +236,8 @@ struct Builder {
     global_warp: [u8; REFS_PER_FRAME],
     scaled: [bool; REFS_PER_FRAME],
     unfiltered_luma: bool,
-    plain_luma: bool,
+    chroma: Option<Chroma>,
+    plain: u32,
 }
 
 impl Capture {
@@ -219,8 +248,16 @@ impl Capture {
     /// Only the actual single-reference MC branch can mark a leaf. Split
     /// reconstruction units share the same leaf's mode, reference and MV.
     pub(crate) fn plain_luma(&mut self) {
+        if let Ok(builder) = &mut self.0
+            && builder.unfiltered_luma
+        {
+            builder.plain |= PLAIN_LUMA;
+        }
+    }
+
+    pub(crate) fn plain_chroma(&mut self) {
         if let Ok(builder) = &mut self.0 {
-            builder.plain_luma = true;
+            builder.plain |= PLAIN_CHROMA;
         }
     }
 
@@ -236,8 +273,12 @@ impl Capture {
         tile: u32,
         bru_copy: bool,
         compound_mode: Option<u8>,
+        same_chroma_leaf: bool,
     ) {
         let Ok(builder) = &mut self.0 else { return };
+        if !same_chroma_leaf {
+            builder.plain &= !PLAIN_CHROMA;
+        }
         if bx < 0 || by < 0 || bw <= 0 || bh <= 0 || b.seg_id as usize >= MAX_SEGMENTS {
             self.0 = Err(BlockMapError::Inconsistent);
             return;
@@ -268,7 +309,9 @@ impl Capture {
     }
 
     pub(crate) fn finish(self, frame: &FrameHeader) -> Result<BlockMap, BlockMapError> {
-        let storage = self.0?.storage;
+        let Builder {
+            storage, chroma, ..
+        } = self.0?;
         if storage.cells.contains(&EMPTY) {
             return Err(BlockMapError::Inconsistent);
         }
@@ -276,6 +319,7 @@ impl Capture {
             coded_width: frame.width as u32,
             coded_height: frame.height as u32,
             sb_size: 64 << frame.sb128,
+            chroma,
             storage: Arc::new(storage),
         })
     }
@@ -309,6 +353,16 @@ impl Builder {
         }
         cells.resize(count, EMPTY);
         let header = &fc.frame_hdr;
+        // §§7.17–7.21. Chroma deblocking, CCSO and restoration are selected
+        // per plane. A luma translation says nothing about chroma BAWP.
+        let restore = crate::decode::compute_restore_planes(header);
+        let unfiltered = |plane: usize| {
+            matches!(fc.cur_pic.p.bpc, 8 | 10)
+                && !grain
+                && header.cdef.enabled == 0
+                && header.ccso.p[plane].enabled == 0
+                && restore & (1 << plane) == 0
+        };
         Ok(Self {
             storage: Storage {
                 stride,
@@ -318,14 +372,16 @@ impl Builder {
             max_blocks,
             global_warp: fc.gmv_warp_allowed,
             scaled: std::array::from_fn(|i| fc.svc[i].iter().any(|axis| axis.scale != 0)),
-            // §§7.17–7.21. Conservatively require each luma stage off.
-            unfiltered_luma: matches!(fc.cur_pic.p.bpc, 8 | 10)
-                && !grain
-                && header.deblock.level_y == [0; 2]
-                && header.cdef.enabled == 0
-                && header.ccso.p[0].enabled == 0
-                && crate::decode::compute_restore_planes(header) & 1 == 0,
-            plain_luma: false,
+            unfiltered_luma: header.deblock.level_y == [0; 2] && unfiltered(0),
+            chroma: (fc.cur_pic.p.layout != PixelLayout::I400).then_some(Chroma {
+                ss_hor: fc.ss_hor as u8,
+                ss_ver: fc.ss_ver as u8,
+                unfiltered: [
+                    header.deblock.level_u == 0 && unfiltered(1),
+                    header.deblock.level_v == 0 && unfiltered(2),
+                ],
+            }),
+            plain: 0,
         })
     }
 
@@ -357,15 +413,14 @@ impl Builder {
             }
         }
 
-        let plain = std::mem::take(&mut self.plain_luma)
-            && self.unfiltered_luma
-            && block.skip_txfm
+        let plain = std::mem::take(&mut self.plain);
+        let eligible = block.skip_txfm
             && block.prediction == Prediction::Inter
             && matches!(
                 block.references,
                 [Some(BlockReference { scaled: false, .. }), None]
             );
-        let address = index as u32 | if plain { PLAIN_LUMA } else { 0 };
+        let address = index as u32 | if eligible { plain } else { 0 };
         // Retain the actual leaf dimensions, clipping only the 4x4 lookup grid.
         let end = (col + block.width as usize / 4).min(*stride);
         for y in row..(row + block.height as usize / 4).min(rows) {
