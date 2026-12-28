@@ -26,7 +26,6 @@ pub(crate) fn reconstruct(
         || (u32::from(refresh) >> seq.ref_frames) != 0
         || tlayer_id > seq.max_tlayer_id
         || seq.max_mlayer_id != 0
-        || !matches!(seq.layout, PixelLayout::I400 | PixelLayout::I420)
         || seq.hbd > 1
     {
         return Err(Rav2dError::InvalidParam);
@@ -158,11 +157,12 @@ fn predict_planes<BD: BitDepth>(fc: &mut FrameContext, bd: BD) -> Result<(), ()>
         3
     };
     for pl in 0..planes {
-        let mul = if pl == 0 { 4 } else { 2 };
+        let x_mul = if pl == 0 { 4 } else { 4 >> fc.ss_hor };
+        let y_mul = if pl == 0 { 4 } else { 4 >> fc.ss_ver };
         let stride = dst.stride_px(pl);
         if dst.plane_stride_bytes(pl) <= 0
             || src.plane_stride_bytes(pl) <= 0
-            || stride < (fc.bw * mul) as usize
+            || stride < (fc.bw * x_mul) as usize
         {
             return Err(());
         }
@@ -173,13 +173,13 @@ fn predict_planes<BD: BitDepth>(fc: &mut FrameContext, bd: BD) -> Result<(), ()>
         let samples = unsafe {
             std::slice::from_raw_parts_mut(
                 ptr.as_ptr().cast::<BD::Pixel>(),
-                stride * (fc.bh * mul) as usize,
+                stride * (fc.bh * y_mul) as usize,
             )
         };
         for y in (0..fc.bh).step_by(sb as usize) {
             for x in (0..fc.bw).step_by(sb as usize) {
                 blocks(x, y, sb, sb, fc.bw, fc.bh, &mut |bx, by, bw, bh| {
-                    let pitch = (bw * mul) as usize;
+                    let pitch = (bw * x_mul) as usize;
                     inter_mc_plane_scaled(
                         bd,
                         ScaledDst::Put(&mut scratch, pitch),
@@ -196,10 +196,9 @@ fn predict_planes<BD: BitDepth>(fc: &mut FrameContext, bd: BD) -> Result<(), ()>
                         fc.ss_ver,
                         svc,
                     );
-                    let count = (bw.min(fc.bw - bx) * mul) as usize;
-                    for row in 0..(bh.min(fc.bh - by) * mul) as usize {
-                        let offset =
-                            (by as usize * mul as usize + row) * stride + (bx * mul) as usize;
+                    let count = (bw.min(fc.bw - bx) * x_mul) as usize;
+                    for row in 0..(bh.min(fc.bh - by) * y_mul) as usize {
+                        let offset = ((by * y_mul) as usize + row) * stride + (bx * x_mul) as usize;
                         samples[offset..offset + count]
                             .copy_from_slice(&scratch[row * pitch..row * pitch + count]);
                     }

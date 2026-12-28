@@ -3204,6 +3204,55 @@ fn bit_exact_bru_partial_updates() {
 }
 
 #[test]
+fn bit_exact_high_chroma_bridge_planes() {
+    use rav2d::{Data, Decoder, Settings};
+
+    // AVM 1.0.0: retain the first 64x64 TU of each clip, then bridge
+    // slot 0 to 39x43 and display it with SEF. Hash the second picture.
+    for (name, key_len, layout, md5) in [
+        (
+            "avmenc/avmenc-i422.obu",
+            832,
+            2,
+            "721e544576fa838826d5041734349b03",
+        ),
+        (
+            "avmenc/avmenc-i444.obu",
+            885,
+            3,
+            "63d441d1b0be50c1d7f3ee5871061f22",
+        ),
+    ] {
+        let bytes = std::fs::read(data(name)).unwrap();
+        for n_threads in [1, 4] {
+            let mut decoder = Decoder::open(&Settings {
+                n_threads,
+                output_invisible_frames: true,
+                ..Settings::default()
+            })
+            .unwrap();
+            decoder
+                .send_data(Some(Data::wrap(bytes[..key_len].to_vec())))
+                .unwrap();
+            let key = decoder.get_picture().unwrap();
+            let bridge = decoder
+                .reconstruct_bridge(0, key.frame_hdr.as_ref().unwrap(), (39, 43), 1, 0)
+                .unwrap();
+            let frame = rav2d_picture_planes(&bridge);
+            assert_eq!(
+                (frame.w, frame.h, frame.bpc, frame.layout),
+                (39, 43, 8, layout)
+            );
+            let mut output = Md5::new();
+            for plane in &frame.planes {
+                output.update(plane);
+            }
+            assert_eq!(output.finish(), md5, "{name} with {n_threads} threads");
+        }
+    }
+}
+
+#[test]
 fn bru_continuations_keep_the_first_header_and_all_activation_bits() {
     use rav2d::{Data, Decoder, Rav2dError, Settings};
     let bytes = std::fs::read(data("bru-groups.obu")).unwrap();
