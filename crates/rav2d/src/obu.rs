@@ -1059,6 +1059,7 @@ pub fn parse_frame_hdr(
         return Err(Rav2dError::InvalidData);
     }
     let mut hdr = FrameHeader {
+        obu_type: Some(obu_type),
         tlayer_id: layers.0,
         mlayer_id: layers.1,
         xlayer_id: layers.2,
@@ -1093,25 +1094,30 @@ pub fn parse_frame_hdr(
         if hdr.existing_frame_idx as u8 >= seqhdr.ref_frames {
             return Err(Rav2dError::InvalidData);
         }
-        // picture_order_count (AV2 §5.9.2): the bit says whether the POC is
-        // implicit. When it is not, the stream spells it out and it has to
-        // agree with the frame being shown (dav2d obu.c, `sef: fix
-        // show-existing frame output mechanism`).
-        if gb.get_bit() == 0 {
-            let coded_poc = gb.get_bits(seqhdr.order_hint_n_bits as i32) as i32;
-            // dav2d reads the slot's header unconditionally here; a stream
-            // pointing at a slot that was never filled would fault it. There is
-            // nothing to compare against in that case, so treat it as the
-            // malformed input it is.
-            let poc = refs[hdr.existing_frame_idx as usize]
-                .p
-                .frame_hdr
-                .as_ref()
-                .map(|h| h.display_order_hint & ((1 << seqhdr.order_hint_n_bits) - 1))
-                .ok_or(Rav2dError::InvalidData)?;
-            if coded_poc != poc {
+        // AV2 §5.18.2. A derived SEF takes its hidden producer's order
+        // and M layer. An explicit SEF has its own, possibly different hint.
+        let index = hdr.existing_frame_idx as usize;
+        let slot = &refs[index];
+        let source = slot.p.frame_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
+        if source.invalidated_alias(index)
+            || slot.restricted
+            || view.is_some_and(|v| v.valid_slots & (1 << index) == 0)
+        {
+            return Err(Rav2dError::InvalidData);
+        }
+        hdr.frame_type = source.frame_type;
+        hdr.derive_sef_order_hint = gb.get_bit() != 0;
+        if hdr.derive_sef_order_hint {
+            if !slot.p.showable || source.show_immediate != 0 || source.show_implicit != 0 {
                 return Err(Rav2dError::InvalidData);
             }
+            hdr.frame_offset = source.frame_offset;
+            hdr.display_order_hint = source.display_order_hint;
+            hdr.mlayer_id = source.mlayer_id;
+        } else {
+            let low = gb.get_bits(seqhdr.order_hint_n_bits as i32) as i32;
+            hdr.frame_offset = low as u16;
+            hdr.display_order_hint = display_order(seqhdr, refs, obu_type, &hdr, low, view)?;
         }
         // film_grain_params for show_existing_frame (AV2 §5.9.31). These bits
         // are in the bitstream whenever the sequence carries grain; skipping
@@ -3058,6 +3064,9 @@ pub fn parse_obus(
             if c.seq_hdr.is_none() {
                 c.frame_hdr = None;
             } else if c.seq_hdr.as_ref().is_none_or(|old| **old != seq_hdr) {
+                crate::decode::output::flush(c);
+                c.first_in_tu = true;
+                c.open_limit = None;
                 c.frame_hdr = None;
                 c.content_light = None;
                 c.mastering_display = None;
@@ -3256,7 +3265,7 @@ pub fn parse_obus(
         }
 
         Some(ObuType::Td) => {
-            // temporal delimiter — no action needed
+            c.first_in_tu = true;
         }
 
         Some(ObuType::Padding) => {
@@ -3293,34 +3302,7 @@ pub fn parse_obus(
                 Some(p) if p.has_data() => p.clone(),
                 _ => return Err(Rav2dError::InvalidData),
             };
-            // dav2d obu.c: dav2d_queue_output(c, &c->refs[idx].p) re-displays the
-            // referenced stored picture, pulling in any deferred frames whose
-            // turn it makes due. The output path takes ownership, so hand it an
-            // independently owned clone of the referenced reconstruction.
-            let copy = crate::decode::clone_picture_mt(&ref_pic, c.n_tc, c.allocator.clone());
-            crate::decode::queue_output(c, copy);
-            // dav2d obu.c: a key-frame show_existing_frame copies the referenced
-            // slot into every other ref slot and clears its showable flag.
-            if c.refs[idx]
-                .p
-                .frame_hdr
-                .as_ref()
-                .is_some_and(|h| h.frame_type == FrameType::Key)
-            {
-                let r = idx;
-                c.refs[r].p.showable = false;
-                for i in 0..crate::headers::NUM_REF_FRAMES {
-                    if i == r {
-                        continue;
-                    }
-                    c.refs[i].p = c.refs[r].p.clone();
-                    c.refs[i].cdf = c.refs[r].cdf.clone();
-                    c.refs[i].segmap = c.refs[r].segmap.clone();
-                    // dav2d obu.c: dav2d_ref_dec(&c->refs[i].refmvs) drops the
-                    // motion field for the overwritten slot (no inc back).
-                    c.refs[i].refmvs = None;
-                }
-            }
+            crate::decode::output::redisplay(c, ref_pic, &fh);
             c.frame_hdr = None;
         } else {
             let total_tiles = fh.tiling.t.cols as i32 * fh.tiling.t.rows as i32;
@@ -4467,7 +4449,14 @@ mod tests {
         // vlc(0)=1, vlc(0)=1, existing_frame_idx=000, poc_is_implicit=1
         // 0b11_000_1_00 = 0xC4
         let data = [0xC4, 0x00];
-        let refs = default_refs();
+        let mut refs = default_refs();
+        refs[0].p.frame_hdr = Some(Arc::new(FrameHeader {
+            display_order_hint: 3,
+            mlayer_id: 1,
+            ..Default::default()
+        }));
+        refs[0].p.showable = true;
+        seqhdr.max_mlayer_id = 1;
         for kind in [ObuType::LeadingSef, ObuType::Sef] {
             let mut gb = GetBits::new(&data);
             let hdr = parse_frame_hdr(
@@ -4481,13 +4470,12 @@ mod tests {
             )
             .unwrap();
             assert_eq!(hdr.show_existing_frame, 1);
+            assert_eq!((hdr.display_order_hint, hdr.mlayer_id), (3, 1));
             assert_eq!(hdr.existing_frame_idx, 0);
         }
     }
 
-    /// With the flag clear the POC is spelled out, and it has to name the frame
-    /// actually being shown. Getting this wrong used to leave those bits in the
-    /// reader and desync every header after it.
+    /// An explicit order is independent of the selected picture's hint.
     #[test]
     fn test_parse_frame_hdr_show_existing_frame_explicit_poc() {
         let mut seqhdr = SequenceHeader::default();
@@ -4518,21 +4506,20 @@ mod tests {
         .unwrap();
         assert_eq!(hdr.existing_frame_idx, 0);
 
-        // The same header naming a different POC is a malformed stream.
+        assert_eq!(hdr.display_order_hint, 5);
         let data = [0xC3, 0x00]; // poc=110 (6), slot holds 5
         let mut gb = GetBits::new(&data);
-        assert!(
-            parse_frame_hdr(
-                &seqhdr,
-                &refs,
-                &Default::default(),
-                ObuType::Sef,
-                &mut gb,
-                (0, 0, 0),
-                None
-            )
-            .is_err()
-        );
+        let hdr = parse_frame_hdr(
+            &seqhdr,
+            &refs,
+            &Default::default(),
+            ObuType::Sef,
+            &mut gb,
+            (0, 0, 0),
+            None,
+        )
+        .unwrap();
+        assert_eq!(hdr.display_order_hint, 6);
     }
 
     #[test]
@@ -4671,10 +4658,11 @@ mod tests {
             n_passes: 1,
             inloop_filters: 0,
             run_decode: false,
-            frame_out: Vec::new(),
+            frame_out: Default::default(),
             #[cfg(feature = "block-map")]
             block_request: None,
-            dpb_poc: -1,
+            first_in_tu: true,
+            open_limit: None,
             order_context: None,
             n_tc: 1,
         }

@@ -11,7 +11,7 @@ use crate::internal::DecoderContext;
 use crate::log::Logger;
 use crate::mem::MemPool;
 use crate::obu;
-use crate::picture::{DefaultPicAllocator, PicAllocator, Picture, ThreadPicture};
+use crate::picture::{DefaultPicAllocator, PicAllocator, Picture};
 
 pub const MAX_THREADS: u32 = 256;
 pub const MAX_FRAME_DELAY: u32 = 256;
@@ -72,7 +72,9 @@ pub struct Settings {
     pub frame_size_limit: u32,
     /// Abort on spec-violating bitstreams instead of best-effort.
     pub strict_std_compliance: bool,
-    /// Output frames not marked for display.
+    /// Return all reconstructions in coding order, including hidden pictures.
+    /// Explicit redisplays still return a picture. Implicit displays do not
+    /// repeat reconstructions on a later frame or on end-of-stream drain.
     pub output_invisible_frames: bool,
     /// Which in-loop filters to apply.
     pub inloop_filters: InloopFilterType,
@@ -147,11 +149,6 @@ fn init_internal() {
     });
 }
 
-struct OutputQueue {
-    pic: ThreadPicture,
-    res: i32,
-}
-
 /// AV2 bitstream decoder.
 ///
 /// Feed compressed OBU data with [`send_data`](Self::send_data), then
@@ -170,11 +167,6 @@ pub struct Decoder {
     input: Data,
     drain: bool,
     flush: AtomicBool,
-
-    dpb: Vec<OutputQueue>,
-    dpb_in: usize,
-    dpb_out: usize,
-    dpb_sz: usize,
 
     seq_hdr_pool: Arc<MemPool>,
     frame_hdr_pool: Arc<MemPool>,
@@ -214,15 +206,6 @@ impl Decoder {
 
         let allocator: Arc<dyn PicAllocator> = Arc::new(DefaultPicAllocator::new());
         let logger = Logger::with_default();
-
-        let dpb_sz = n_fc as usize + 16;
-        let mut dpb = Vec::with_capacity(dpb_sz);
-        for _ in 0..dpb_sz {
-            dpb.push(OutputQueue {
-                pic: ThreadPicture::new(),
-                res: 0,
-            });
-        }
 
         let task_thread = if n_tc > 1 {
             Some(TaskThread {
@@ -264,10 +247,11 @@ impl Decoder {
             n_passes: 1,
             inloop_filters: s.inloop_filters.to_flags(),
             run_decode: s.run_decode,
-            frame_out: Vec::new(),
+            frame_out: Default::default(),
             #[cfg(feature = "block-map")]
             block_request: None,
-            dpb_poc: -1,
+            first_in_tu: true,
+            open_limit: None,
             order_context: None,
             n_tc,
         };
@@ -283,10 +267,6 @@ impl Decoder {
             input: Data::new(),
             drain: false,
             flush: AtomicBool::new(false),
-            dpb,
-            dpb_in: 0,
-            dpb_out: 0,
-            dpb_sz,
             seq_hdr_pool: Arc::new(MemPool::new()),
             frame_hdr_pool: Arc::new(MemPool::new()),
             segmap_pool: Arc::new(MemPool::new()),
@@ -331,7 +311,6 @@ impl Decoder {
     ) -> Result<Arc<Picture>, Rav2dError> {
         if self.drain
             || self.input.has_data()
-            || self.output_picture_ready()
             || self.ctx.frame_hdr.is_some()
             || !self.ctx.frame_out.is_empty()
             || !self.ctx.tile.is_empty()
@@ -388,9 +367,8 @@ impl Decoder {
     pub fn get_picture(&mut self) -> Result<Picture, Rav2dError> {
         self.gen_picture()?;
 
-        if self.drain {
-            crate::decode::queue_flush(&mut self.ctx);
-            self.drain_frame_out();
+        if self.drain && self.input.is_empty() && self.ctx.frame_out.is_empty() {
+            crate::decode::output::flush(&mut self.ctx);
         }
 
         self.output_image()
@@ -421,25 +399,8 @@ impl Decoder {
         Ok((picture, map))
     }
 
-    /// Move everything `queue_output`/`queue_flush` has put in display order
-    /// into the output ring, keeping that order.
-    fn drain_frame_out(&mut self) {
-        let frames = std::mem::take(&mut self.ctx.frame_out);
-        for pic in frames {
-            self.dpb[self.dpb_in].pic.p = pic;
-            self.dpb_in += 1;
-            if self.dpb_in == self.dpb_sz {
-                self.dpb_in = 0;
-            }
-        }
-    }
-
-    fn output_picture_ready(&self) -> bool {
-        self.dpb_out != self.dpb_in
-    }
-
     fn gen_picture(&mut self) -> Result<(), Rav2dError> {
-        if self.output_picture_ready() {
+        if !self.ctx.frame_out.is_empty() {
             return Ok(());
         }
 
@@ -458,9 +419,6 @@ impl Decoder {
                         self.ctx.order_context = None;
                         self.input.unref();
                     }
-                    // A single parse_obus call may finish several frames; they
-                    // are already in display order in `frame_out`.
-                    self.drain_frame_out();
                 }
                 Err(_e) => {
                     self.ctx.discard_tile_groups();
@@ -469,7 +427,7 @@ impl Decoder {
                 }
             }
 
-            if self.output_picture_ready() {
+            if !self.ctx.frame_out.is_empty() {
                 break;
             }
         }
@@ -478,7 +436,7 @@ impl Decoder {
     }
 
     fn output_image(&mut self) -> Result<Picture, Rav2dError> {
-        if self.dpb_in == self.dpb_out {
+        let Some(mut pic) = self.ctx.frame_out.pop_front() else {
             if !self.drain {
                 return Err(Rav2dError::Again);
             }
@@ -488,17 +446,7 @@ impl Decoder {
                 return Err(Rav2dError::InvalidData);
             }
             return Err(Rav2dError::Eof);
-        }
-
-        let q = &mut self.dpb[self.dpb_out];
-        let mut pic = Picture::new();
-        std::mem::swap(&mut pic, &mut q.pic.p);
-        q.pic.unref();
-
-        self.dpb_out += 1;
-        if self.dpb_out == self.dpb_sz {
-            self.dpb_out = 0;
-        }
+        };
 
         // Film grain is display-only: it must not feed inter prediction, so it is
         // applied to a fresh output copy here (the DPB/reference copy stays
@@ -519,20 +467,14 @@ impl Decoder {
     pub fn flush(&mut self) {
         self.input.unref();
 
-        for q in &mut self.dpb {
-            if q.pic.p.has_data() {
-                q.pic.unref();
-            }
-        }
-        self.dpb_in = 0;
-        self.dpb_out = 0;
         self.drain = false;
 
         // Release the picture and CDF with the rest of the slot. A bridge
         // can be the last owner of a large allocation in multiple slots.
         self.ctx.refs = Default::default();
         self.ctx.frame_out.clear();
-        self.ctx.dpb_poc = -1;
+        self.ctx.first_in_tu = true;
+        self.ctx.open_limit = None;
 
         self.ctx.discard_tile_groups();
         self.ctx.seq_hdr = None;

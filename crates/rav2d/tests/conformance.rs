@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 /// One decoded frame's planes, with stride padding stripped (tightly packed
 /// rows), so two decoders' outputs are directly comparable regardless of stride.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FramePlanes {
     pub w: i32,
     pub h: i32,
@@ -379,67 +379,9 @@ pub fn dav2d_decode(path: &PathBuf) -> Vec<FramePlanes> {
     dav2d_decode_filters(path, 0)
 }
 
-/// Like `dav2d_decode`, but also emits invisibly-coded (non-shown) frames in
-/// CODING order (`output_invisible_frames`). rav2d currently outputs every
-/// decoded frame in coding order without visibility filtering, so this gives a
-/// frame list whose keyframe (a non-shown keyframe lands here too) can be
-/// matched 1:1 against rav2d for the all-intra sweep. Filters/grain off.
+/// All reconstructions in coding order, with filters and grain off.
 pub fn dav2d_decode_invisible(path: &PathBuf) -> Vec<FramePlanes> {
-    use rav2d_sys as sys;
-    let data = std::fs::read(path).expect("read clip");
-    let mut frames = Vec::new();
-
-    unsafe {
-        let mut settings: sys::Dav2dSettings = std::mem::zeroed();
-        sys::dav2d_default_settings(&mut settings);
-        settings.n_threads = 1;
-        settings.apply_grain = 0;
-        settings.inloop_filters = 0;
-        settings.output_invisible_frames = 1;
-
-        let mut ctx: *mut sys::Dav2dContext = std::ptr::null_mut();
-        let r = sys::dav2d_open(&mut ctx, &settings);
-        assert_eq!(r, 0, "dav2d_open failed: {r}");
-
-        let mut d: sys::Dav2dData = std::mem::zeroed();
-        let buf = sys::dav2d_data_create(&mut d, data.len());
-        assert!(!buf.is_null(), "dav2d_data_create failed");
-        std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
-
-        let mut drained = false;
-        loop {
-            loop {
-                let mut pic: sys::Dav2dPicture = std::mem::zeroed();
-                let pr = sys::dav2d_get_picture(ctx, &mut pic);
-                if pr == EAGAIN || pr < 0 {
-                    break;
-                }
-                frames.push(extract_planes(&pic));
-                sys::dav2d_picture_unref(&mut pic);
-            }
-            if d.sz > 0 {
-                let sr = sys::dav2d_send_data(ctx, &mut d);
-                if sr < 0 && sr != EAGAIN {
-                    panic!("dav2d_send_data failed: {sr}");
-                }
-            } else if !drained {
-                drained = true;
-                sys::dav2d_send_data(ctx, std::ptr::null_mut());
-            } else {
-                let mut pic: sys::Dav2dPicture = std::mem::zeroed();
-                let pr = sys::dav2d_get_picture(ctx, &mut pic);
-                if pr == 0 {
-                    frames.push(extract_planes(&pic));
-                    sys::dav2d_picture_unref(&mut pic);
-                } else {
-                    break;
-                }
-            }
-        }
-        sys::dav2d_close(&mut ctx);
-    }
-
-    frames
+    dav2d_coded(path, 0, false)
 }
 
 /// Decode a clip with the dav2d C reference library at the given in-loop-filter
@@ -512,11 +454,17 @@ pub fn dav2d_decode_filters(path: &PathBuf, inloop_filters: u32) -> Vec<FramePla
     frames
 }
 
-/// Like `dav2d_decode_filters`, but also emits invisibly-coded (non-shown)
-/// frames in CODING order (`output_invisible_frames`). This lets a non-shown
-/// keyframe be matched 1:1 against rav2d's coding-order output even with filters
-/// on. Film grain off.
+/// Coding order with selected filters and no film grain.
 pub fn dav2d_decode_filters_invisible(path: &PathBuf, inloop_filters: u32) -> Vec<FramePlanes> {
+    dav2d_coded(path, inloop_filters, false)
+}
+
+/// Coding order with every filter and film grain applied.
+pub fn dav2d_decode_grain(path: &PathBuf) -> Vec<FramePlanes> {
+    dav2d_coded(path, DAV2D_INLOOPFILTER_ALL, true)
+}
+
+fn dav2d_coded(path: &PathBuf, inloop_filters: u32, grain: bool) -> Vec<FramePlanes> {
     use rav2d_sys as sys;
     let data = std::fs::read(path).expect("read clip");
     let mut frames = Vec::new();
@@ -525,7 +473,7 @@ pub fn dav2d_decode_filters_invisible(path: &PathBuf, inloop_filters: u32) -> Ve
         let mut settings: sys::Dav2dSettings = std::mem::zeroed();
         sys::dav2d_default_settings(&mut settings);
         settings.n_threads = 1;
-        settings.apply_grain = 0;
+        settings.apply_grain = i32::from(grain);
         settings.inloop_filters = inloop_filters;
         settings.output_invisible_frames = 1;
 
@@ -538,96 +486,35 @@ pub fn dav2d_decode_filters_invisible(path: &PathBuf, inloop_filters: u32) -> Ve
         assert!(!buf.is_null(), "dav2d_data_create failed");
         std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
 
-        let mut drained = false;
+        // With n_threads=1, dav2d returns each reconstruction synchronously
+        // in invisible mode. lib.c also runs queue_flush on drain, replaying
+        // implicit pictures it already returned. Verify every such copy,
+        // but count only the actual coding-order outputs in the oracle.
+        let mut draining = false;
         loop {
-            loop {
-                let mut pic: sys::Dav2dPicture = std::mem::zeroed();
-                let pr = sys::dav2d_get_picture(ctx, &mut pic);
-                if pr == EAGAIN || pr < 0 {
-                    break;
-                }
-                frames.push(extract_planes(&pic));
+            let mut pic: sys::Dav2dPicture = std::mem::zeroed();
+            let pr = sys::dav2d_get_picture(ctx, &mut pic);
+            if pr == 0 {
+                let planes = extract_planes(&pic);
                 sys::dav2d_picture_unref(&mut pic);
-            }
-            if d.sz > 0 {
+                if draining {
+                    assert!(
+                        frames.contains(&planes),
+                        "unexpected new dav2d picture at EOF: {path:?}"
+                    );
+                } else {
+                    frames.push(planes);
+                }
+            } else if d.sz > 0 {
                 let sr = sys::dav2d_send_data(ctx, &mut d);
                 if sr < 0 && sr != EAGAIN {
                     panic!("dav2d_send_data failed: {sr}");
                 }
-            } else if !drained {
-                drained = true;
+            } else if !draining {
+                draining = true;
                 sys::dav2d_send_data(ctx, std::ptr::null_mut());
             } else {
-                let mut pic: sys::Dav2dPicture = std::mem::zeroed();
-                let pr = sys::dav2d_get_picture(ctx, &mut pic);
-                if pr == 0 {
-                    frames.push(extract_planes(&pic));
-                    sys::dav2d_picture_unref(&mut pic);
-                } else {
-                    break;
-                }
-            }
-        }
-        sys::dav2d_close(&mut ctx);
-    }
-
-    frames
-}
-
-/// Decode with dav2d with film grain APPLIED to the output (`apply_grain=1`),
-/// in-loop filters on (default), emitting non-shown frames in coding order
-/// (`output_invisible_frames`) so the frame list matches rav2d's coding-order
-/// output. Used by the grain-applied bit-exact oracle.
-pub fn dav2d_decode_grain(path: &PathBuf) -> Vec<FramePlanes> {
-    use rav2d_sys as sys;
-    let data = std::fs::read(path).expect("read clip");
-    let mut frames = Vec::new();
-
-    unsafe {
-        let mut settings: sys::Dav2dSettings = std::mem::zeroed();
-        sys::dav2d_default_settings(&mut settings);
-        settings.n_threads = 1;
-        settings.apply_grain = 1;
-        settings.inloop_filters = DAV2D_INLOOPFILTER_ALL;
-        settings.output_invisible_frames = 1;
-
-        let mut ctx: *mut sys::Dav2dContext = std::ptr::null_mut();
-        let r = sys::dav2d_open(&mut ctx, &settings);
-        assert_eq!(r, 0, "dav2d_open failed: {r}");
-
-        let mut d: sys::Dav2dData = std::mem::zeroed();
-        let buf = sys::dav2d_data_create(&mut d, data.len());
-        assert!(!buf.is_null(), "dav2d_data_create failed");
-        std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
-
-        let mut drained = false;
-        loop {
-            loop {
-                let mut pic: sys::Dav2dPicture = std::mem::zeroed();
-                let pr = sys::dav2d_get_picture(ctx, &mut pic);
-                if pr == EAGAIN || pr < 0 {
-                    break;
-                }
-                frames.push(extract_planes(&pic));
-                sys::dav2d_picture_unref(&mut pic);
-            }
-            if d.sz > 0 {
-                let sr = sys::dav2d_send_data(ctx, &mut d);
-                if sr < 0 && sr != EAGAIN {
-                    panic!("dav2d_send_data failed: {sr}");
-                }
-            } else if !drained {
-                drained = true;
-                sys::dav2d_send_data(ctx, std::ptr::null_mut());
-            } else {
-                let mut pic: sys::Dav2dPicture = std::mem::zeroed();
-                let pr = sys::dav2d_get_picture(ctx, &mut pic);
-                if pr == 0 {
-                    frames.push(extract_planes(&pic));
-                    sys::dav2d_picture_unref(&mut pic);
-                } else {
-                    break;
-                }
+                break;
             }
         }
         sys::dav2d_close(&mut ctx);
@@ -751,6 +638,14 @@ pub fn rav2d_decode_filters(
     path: &PathBuf,
     inloop_filters: rav2d::InloopFilterType,
 ) -> Vec<FramePlanes> {
+    decode_filtered(path, inloop_filters, true)
+}
+
+fn decode_filtered(
+    path: &PathBuf,
+    inloop_filters: rav2d::InloopFilterType,
+    output_invisible_frames: bool,
+) -> Vec<FramePlanes> {
     use rav2d::{Data, Decoder, Settings};
     let bytes = std::fs::read(path).expect("read clip");
     let s = Settings {
@@ -758,7 +653,7 @@ pub fn rav2d_decode_filters(
         apply_grain: false,
         run_decode: true,
         inloop_filters,
-        output_invisible_frames: true,
+        output_invisible_frames,
         ..Settings::default()
     };
     let mut dec = Decoder::open(&s).expect("open");
@@ -2694,7 +2589,7 @@ fn bit_exact_scaled_ref_sweep() {
     };
 
     let coded = rav2d_decode(&path);
-    assert_eq!(coded.len(), UNFILTERED.len() + 1);
+    assert_eq!(coded.len(), UNFILTERED.len());
     for (i, (frame, expected)) in coded.iter().zip(UNFILTERED).enumerate() {
         check_layout(i, frame, if i == 0 { 128 } else { 64 });
         for (pl, (plane, digest)) in frame.planes.iter().zip(expected).enumerate() {
@@ -2705,13 +2600,16 @@ fn bit_exact_scaled_ref_sweep() {
     }
 
     // Coding picture 2 has display hint 9 and implicit_output_picture=1.
-    // Draining emits it again after hint 8. There is no explicit SEF OBU.
-    let deferred = &coded[UNFILTERED.len()];
-    check_layout(UNFILTERED.len(), deferred, 64);
+    // It is the last picture in display order, but occurs only once in
+    // coding order. There is no explicit SEF OBU.
+    let raw_display = decode_filtered(&path, rav2d::InloopFilterType::None, false);
+    assert_eq!(raw_display.len(), 10);
+    let deferred = &raw_display[9];
+    check_layout(9, deferred, 64);
     assert_eq!(
         first_hbd_divergence(&coded[2], deferred),
         None,
-        "drain must show coding picture 2"
+        "last display must show coding picture 2"
     );
 
     let displayed = rav2d_decode_display(&path);
@@ -3186,6 +3084,81 @@ fn empty_switch_reference_list_cannot_predict_an_inter_block() {
         decoder.get_picture(),
         Err(Rav2dError::InvalidData)
     ));
+}
+
+// AVM 1.0.0 two-layer streams. Reordered TIP, explicit redisplay and
+// independent layers with equal hints. Hashes cover avmdec's display order.
+#[test]
+fn embedded_output_uses_the_hint_and_layer_once_per_producer() {
+    for (name, count, digest) in [
+        ("mt-delayed-tip.obu", 12, "3afaf1296b0934a9444c08f09e730c11"),
+        ("mt-delayed-show.obu", 6, "48f421e1403f2dec1086e147aca5655d"),
+        (
+            "mt-delayed-switch.obu",
+            5,
+            "d990c07034ca0048ce45a3931a5be7bb",
+        ),
+    ] {
+        check_square_display(name, 64, 1, count, digest);
+    }
+}
+
+#[test]
+fn delayed_layers_release_on_the_triggering_temporal_unit() {
+    use rav2d::{Data, Decoder, Rav2dError, Settings};
+
+    let stream = include_bytes!("data/mt-delayed-tip.obu");
+    let offsets = [
+        0,
+        74,
+        88,
+        120,
+        127,
+        134,
+        153,
+        161,
+        169,
+        176,
+        184,
+        191,
+        stream.len(),
+    ];
+    // Independently recorded at AVM's output call for each input TU.
+    let counts = [1, 1, 0, 0, 1, 0, 0, 3, 1, 1, 1, 3];
+    let mut decoder = Decoder::open(&Settings::default()).unwrap();
+    let mut position = 0;
+    for (range, n) in offsets.windows(2).zip(counts) {
+        decoder
+            .send_data(Some(Data::wrap(stream[range[0]..range[1]].to_vec())))
+            .unwrap();
+        for _ in 0..n {
+            let pic = decoder.get_picture().unwrap();
+            let h = pic.frame_hdr.as_ref().unwrap();
+            assert_eq!(
+                (h.display_order_hint, h.mlayer_id),
+                (position / 2, (position % 2) as u8)
+            );
+            position += 1;
+        }
+        assert!(matches!(decoder.get_picture(), Err(Rav2dError::Again)));
+    }
+    assert_eq!(position, 12);
+    decoder.send_data(None).unwrap();
+    assert!(matches!(decoder.get_picture(), Err(Rav2dError::Eof)));
+
+    // Coded-order callers must not receive a second copy on drain,
+    // including if the whole packet is submitted immediately before EOF.
+    let mut coded = Decoder::open(&Settings {
+        output_invisible_frames: true,
+        ..Default::default()
+    })
+    .unwrap();
+    coded.send_data(Some(Data::wrap(stream.to_vec()))).unwrap();
+    coded.send_data(None).unwrap();
+    for _ in 0..12 {
+        coded.get_picture().unwrap();
+    }
+    assert!(matches!(coded.get_picture(), Err(Rav2dError::Eof)));
 }
 
 fn check_square_display(name: &str, side: i32, layout: i32, count: usize, md5: &str) {

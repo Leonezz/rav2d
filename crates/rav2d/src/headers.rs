@@ -781,7 +781,10 @@ pub struct FrameHeader {
     pub tlayer_id: u8,
     pub mlayer_id: u8,
     pub xlayer_id: u8,
+    /// Coded unit kind, including leading and open-loop pictures.
+    pub obu_type: Option<ObuType>,
     pub show_existing_frame: u8,
+    pub derive_sef_order_hint: bool,
     pub existing_frame_idx: i8,
     pub ltr_id: i8,
     pub frame_presentation_delay: u32,

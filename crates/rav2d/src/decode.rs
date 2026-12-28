@@ -25,6 +25,7 @@ use crate::tables::{
 use crate::warpmv::{find_affine_int, get_shear_params, set_affine_mv2d};
 
 pub(crate) mod bridge;
+pub(crate) mod output;
 
 pub fn init_wiener(frame_hdr: &FrameHeader, lf: &mut LoopFilterState) {
     let rtype = frame_hdr.restoration.p[0].restoration_type;
@@ -4392,7 +4393,7 @@ pub fn submit_frame(
 
     // Hand the reconstructed picture to the output path, but only if the
     // bitstream asks to show it now (dav2d decode.c:5510). A frame coded for
-    // later display stays in the reference slots until `queue_output` or the
+    // later display stays in the reference slots until a later display or the
     // end-of-stream flush reaches its turn.
     //
     // The output buffer must be independently owned; clone the shared pixels.
@@ -4401,7 +4402,7 @@ pub fn submit_frame(
     if frame_hdr.show_immediate != 0 || c.output_invisible_frames {
         let display_threads = c.n_tc;
         let copy = clone_picture_mt(&shared, display_threads, c.allocator.clone());
-        queue_output(c, copy);
+        output::immediate(c, copy, &frame_hdr);
     }
     Ok(())
 }
@@ -4809,12 +4810,23 @@ fn reconstruct_and_store(
         None
     };
     let refresh = frame_hdr.refresh_frame_flags;
+    let coded = matches!(input, FrameInput::Coded);
+    if coded {
+        output::begin(c, &frame_hdr);
+    }
+    let first = refresh.trailing_zeros() as usize;
     for i in 0..crate::headers::NUM_REF_FRAMES {
         if refresh & (1 << i) != 0 {
+            if coded {
+                output::before_refresh(c, i);
+            }
             c.refs[i].restricted = false;
             c.refs[i].p.pic = Some(shared.clone());
             c.refs[i].p.frame_hdr = Some(frame_hdr.clone());
-            c.refs[i].p.showable = frame_hdr.show_immediate == 0;
+            // Replacing a later slot can already have shown the copy in
+            // the first slot. A new alias must not make it pending again.
+            c.refs[i].p.showable =
+                frame_hdr.show_immediate == 0 && (i == first || c.refs[first].p.showable);
             c.refs[i].cdf = out_cdf_for_refs.clone();
             c.refs[i].segmap = if frame_hdr.segmentation.update_map != 0 {
                 cur_segmap_arc.clone()
@@ -4842,121 +4854,6 @@ fn reconstruct_and_store(
     }
 
     Ok(shared)
-}
-
-// ---------------------------------------------------------------------------
-// Output queueing (dav2d lib.c: queue_append / queue_flush / dav2d_queue_output)
-//
-// Frames are decoded in coding order, which is not the order they are shown in.
-// A frame the bitstream does not ask to show right away stays in the reference
-// slots marked `show_implicit`, and its turn comes either when a later frame is
-// displayed past it or when the stream drains. Getting this wrong is invisible
-// to a pixel-comparison test that matches frames by content and ignores order,
-// and very visible to anyone watching the video.
-// ---------------------------------------------------------------------------
-
-/// Put a finished picture on the output queue and move the display position to
-/// it (dav2d `queue_append`).
-pub(crate) fn queue_append(c: &mut crate::internal::DecoderContext, pic: crate::picture::Picture) {
-    if let Some(fh) = pic.frame_hdr.as_ref() {
-        c.dpb_poc = fh.display_order_hint;
-    }
-    c.frame_out.push(pic);
-}
-
-/// Queue the picture held in reference slot `n`. The output path takes
-/// ownership, so the slot keeps its own copy for prediction.
-fn queue_append_ref(c: &mut crate::internal::DecoderContext, n: usize) {
-    let Some(src) = c.refs[n].p.pic.clone() else {
-        return;
-    };
-    let copy = clone_picture_mt(&src, c.n_tc, c.allocator.clone());
-    queue_append(c, copy);
-}
-
-/// Display POC of the picture stored in reference slot `n`.
-fn ref_slot_poc(c: &crate::internal::DecoderContext, n: usize) -> Option<i32> {
-    let slot = &c.refs[n].p;
-    let hdr = slot.frame_hdr.as_ref()?;
-    if hdr.show_implicit == 0 {
-        return None;
-    }
-    let pic = slot.pic.as_ref()?;
-    if !pic.has_data() {
-        return None;
-    }
-    Some(hdr.display_order_hint)
-}
-
-/// The deferred reference that comes next in display order: the smallest POC
-/// past the current display position, and — when `limit` is given — before it.
-///
-/// `limit` is what separates the two callers. `queue_output` passes the POC of
-/// the frame being shown, so only frames that belong *before* it come out.
-/// `queue_flush` passes `None` at end of stream, where everything left is due.
-fn next_deferred_ref(
-    c: &crate::internal::DecoderContext,
-    mask: u32,
-    limit: Option<i32>,
-) -> Option<usize> {
-    let mut cand: Option<usize> = None;
-    let mut bound = limit;
-    for n in 0..crate::headers::NUM_REF_FRAMES {
-        if mask & (1 << n) != 0 {
-            continue;
-        }
-        let Some(ipoc) = ref_slot_poc(c, n) else {
-            continue;
-        };
-        if ipoc <= c.dpb_poc || bound.is_some_and(|b| ipoc >= b) {
-            continue;
-        }
-        cand = Some(n);
-        bound = Some(ipoc);
-    }
-    cand
-}
-
-/// Queue `pic` for display, along with any deferred frames whose turn it makes
-/// due (dav2d `dav2d_queue_output`).
-pub(crate) fn queue_output(c: &mut crate::internal::DecoderContext, pic: crate::picture::Picture) {
-    if c.output_invisible_frames || c.seq_hdr.is_none() {
-        queue_append(c, pic);
-        return;
-    }
-    let poc = pic.frame_hdr.as_ref().map(|h| h.display_order_hint);
-
-    // Deferred frames that belong before this one, earliest first.
-    let mut mask = 0u32;
-    while let Some(n) = next_deferred_ref(c, mask, poc) {
-        mask |= 1 << n;
-        queue_append_ref(c, n);
-    }
-
-    queue_append(c, pic);
-
-    // Then any deferred frame that directly follows the one just shown, and
-    // whatever directly follows that.
-    loop {
-        let next = (0..crate::headers::NUM_REF_FRAMES)
-            .find(|&n| mask & (1 << n) == 0 && ref_slot_poc(c, n) == Some(c.dpb_poc + 1));
-        let Some(n) = next else { break };
-        mask |= 1 << n;
-        queue_append_ref(c, n);
-    }
-}
-
-/// End-of-stream flush: every deferred frame still held back is now due, in
-/// display order (dav2d `queue_flush`).
-pub(crate) fn queue_flush(c: &mut crate::internal::DecoderContext) {
-    if c.seq_hdr.is_none() {
-        return;
-    }
-    let mut mask = 0u32;
-    while let Some(n) = next_deferred_ref(c, mask, None) {
-        mask |= 1 << n;
-        queue_append_ref(c, n);
-    }
 }
 
 /// Clone a `Picture`'s pixel planes into a fresh independently-owned allocation

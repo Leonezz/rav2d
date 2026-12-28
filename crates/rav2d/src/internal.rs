@@ -420,19 +420,15 @@ pub struct DecoderContext {
     /// worked through; the orchestration runs end-to-end when enabled.
     pub run_decode: bool,
 
-    /// Pictures queued for output, already in display order. `queue_output`
-    /// (dav2d `dav2d_queue_output`, lib.c) puts them here: the frame the
-    /// bitstream asked to show, surrounded by any deferred `show_implicit`
-    /// references whose turn to be displayed has come. The decoder drains this
-    /// into its output ring in order.
-    pub frame_out: Vec<crate::picture::Picture>,
+    /// One input OBU at a time produces at most the reference slots
+    /// plus the current picture. No further input until these are read.
+    pub frame_out: std::collections::VecDeque<crate::picture::Picture>,
     #[cfg(feature = "block-map")]
     pub(crate) block_request: Option<crate::block_map::Request>,
 
-    /// Display position of the most recently queued frame (dav2d `c->dpb_poc`).
-    /// The deferred-frame scans measure against it to decide which stored
-    /// references are due for display.
-    pub dpb_poc: i32,
+    pub first_in_tu: bool,
+    /// §7.21.5 compares the unscaled OLK hint across all embedded layers.
+    pub open_limit: Option<i32>,
     /// Taken by the first frame header in a projected input packet.
     pub order_context: Option<crate::OrderHintContext>,
 
