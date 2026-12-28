@@ -102,41 +102,7 @@ unsafe fn extract_planes(pic: &rav2d_sys::Dav2dPicture) -> FramePlanes {
 /// invisible frames too, so they can check every coded frame's reconstruction.
 /// Here the visibility and ordering decisions are exactly what is under test.
 pub fn rav2d_decode_display(path: &PathBuf) -> Vec<FramePlanes> {
-    use rav2d::{Data, Decoder, Settings};
-    let bytes = std::fs::read(path).expect("read clip");
-    let s = Settings {
-        n_threads: 1,
-        apply_grain: true,
-        run_decode: true,
-        inloop_filters: rav2d::InloopFilterType::All,
-        output_invisible_frames: false,
-        ..Settings::default()
-    };
-    let mut dec = Decoder::open(&s).expect("open");
-
-    let mut frames = Vec::new();
-    let mut sent = false;
-    loop {
-        if !sent {
-            match dec.send_data(Some(Data::wrap(bytes.clone()))) {
-                Ok(()) => sent = true,
-                Err(rav2d::Rav2dError::Again) => {}
-                Err(_) => break,
-            }
-        }
-        match dec.get_picture() {
-            Ok(pic) => frames.push(rav2d_picture_planes(&pic)),
-            Err(rav2d::Rav2dError::Again) => {
-                if sent {
-                    let _ = dec.send_data(None);
-                } else {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    frames
+    decode_threaded_output(path, 1, true, false)
 }
 
 /// MD5, so the decoder output can be checked against the reference hashes that
@@ -731,6 +697,15 @@ pub fn rav2d_decode_grain(path: &PathBuf) -> Vec<FramePlanes> {
 /// in-loop filter pipeline + film grain. Used by `mt_matches_single_thread` to
 /// prove that multi-threaded decode is byte-identical to single-threaded.
 pub fn rav2d_decode_threads(path: &PathBuf, n_threads: u32, apply_grain: bool) -> Vec<FramePlanes> {
+    decode_threaded_output(path, n_threads, apply_grain, true)
+}
+
+fn decode_threaded_output(
+    path: &PathBuf,
+    n_threads: u32,
+    apply_grain: bool,
+    output_invisible_frames: bool,
+) -> Vec<FramePlanes> {
     use rav2d::{Data, Decoder, Settings};
     let bytes = std::fs::read(path).expect("read clip");
     let s = Settings {
@@ -738,7 +713,7 @@ pub fn rav2d_decode_threads(path: &PathBuf, n_threads: u32, apply_grain: bool) -
         apply_grain,
         run_decode: true,
         inloop_filters: rav2d::InloopFilterType::All,
-        output_invisible_frames: true,
+        output_invisible_frames,
         ..Settings::default()
     };
     let mut dec = Decoder::open(&s).expect("open");
@@ -3087,6 +3062,70 @@ fn mt_matches_single_thread() {
 // --sb-size=64 --end-usage=q --qp=138. All pictures are immediate. Compare
 // packed Y/U/V in display order with avmdec --rawvideo --threads=1
 // --skip-film-grain --output-bit-depth=10. dav2d skips the use_bru bit.
+// Original 8-bit ramps and moving textures, encoded by AVM 1.0.0 with
+// variance AQ segment choices forced at encode time. Whole-stream digests
+// from the unmodified avmdec --threads=1 --rawvideo, packed Y, U, V.
+// The first three alternate lossless Y cells over lossy chroma with SDP.
+// The last two inherit ID 15 and code adjacent temporal predictions,
+// respectively. Both include a subsequent picture using the updated state.
+#[test]
+fn bit_exact_segment_inheritance_prediction_and_lossless_cdef() {
+    for (name, side, layout, count, md5) in [
+        (
+            "cdef-sdp-420.obu",
+            16,
+            1,
+            1,
+            "b78c4ca2b09e7773ec991e6349ed2cdc",
+        ),
+        (
+            "cdef-sdp-422.obu",
+            16,
+            2,
+            1,
+            "078744f7a94ccb013d98569c6e85adf6",
+        ),
+        (
+            "cdef-sdp-444.obu",
+            16,
+            3,
+            1,
+            "4c792719d3e5e26699c37199854c6091",
+        ),
+        (
+            "segmap-inherit-15.obu",
+            8,
+            1,
+            3,
+            "7efa8df67e56f9cdfc0c12d7f1d3c503",
+        ),
+        (
+            "segpred-cdf.obu",
+            16,
+            1,
+            3,
+            "638b5d6e13fcb31062c95b5fd2b9aa26",
+        ),
+    ] {
+        for threads in [1, 4] {
+            let frames = decode_threaded_output(&data(name), threads, false, false);
+            assert_eq!(frames.len(), count, "{name} with {threads} threads");
+            let mut output = Md5::new();
+            for f in frames {
+                assert_eq!(
+                    (f.w, f.h, f.bpc, f.layout),
+                    (side, side, 8, layout),
+                    "{name}"
+                );
+                for plane in &f.planes {
+                    output.update(plane);
+                }
+            }
+            assert_eq!(output.finish(), md5, "{name} with {threads} threads");
+        }
+    }
+}
+
 #[test]
 fn bit_exact_bru_inactive_and_following_inter() {
     // A 96x80 grid alternating between two levels. Hints 3 and 4 update
