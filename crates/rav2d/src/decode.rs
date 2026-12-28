@@ -18233,6 +18233,10 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
                         };
 
                         if imax(bw4, bh4) <= 16 {
+                            // AV2 §5.20.3.2, is_partition_allowed(). Only a
+                            // shared tree with chroma needs the last child
+                            // to carry a chroma reference inside the frame.
+                            let shared_chroma = fi.has_chroma_layout && cbs == lbs;
                             let bwh4ss2 = [bw4 >> fi.ss_hor, bh4 >> fi.ss_ver];
                             let ndir = (!dir) as usize & 1;
                             let ddir = dir as usize;
@@ -18240,7 +18244,7 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
                                 && bwh4ss[ndir] >= 4
                                 && bwh4ss[ddir] >= 2
                                 && b_dim[ndir] as i32 * 8 >= b_dim[ddir] as i32 * 4 + aspect_isn8
-                                && (cbs != lbs
+                                && (!shared_chroma
                                     || (bwh4ss2[ndir] >= 4 && bwh4ss2[ddir] >= 2)
                                     || (if dir != 0 {
                                         if lbs == BlockSize::Bs32x8 {
@@ -18258,7 +18262,7 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
                             let mut has_hv4ab = bwh4ss[ndir] >= 8
                                 && fi.uneven_4way
                                 && b_dim[ndir] as i32 * 8 >= b_dim[ddir] as i32 * 8 + aspect_isn8
-                                && (cbs != lbs
+                                && (!shared_chroma
                                     || bwh4ss2[ndir] >= 8
                                     || (if dir != 0 {
                                         *bx + (qw4 >> 1) * 7 < fi.bw
