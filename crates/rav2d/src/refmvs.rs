@@ -4,6 +4,7 @@ use crate::levels::INVALID_MV;
 use crate::levels::{Av2Block, BlockSize, Mv, MvXY, RefPair};
 
 pub const INVALID_TRAJ: u16 = 0x8080;
+const MAX_FRAME_DISTANCE: i32 = 31;
 pub const INVALID_REF2CUR: i8 = -32;
 
 static DIV_MULT: [u16; 32] = [
@@ -3173,8 +3174,10 @@ pub fn init_frame(
         if topo_cnt > 1 {
             let mut ref_done = [[0u8; 2]; 7];
             for n in 0..n_refs {
-                // §7.9.1: the picture being updated is not a projection source.
+                // §7.9.1 record_projection_with_type excludes these
+                // sources before consuming any motion-field budget.
                 if rp_ref[n].is_none()
+                    || get_poc_diff(ref_poc[n], poc).abs() > MAX_FRAME_DISTANCE
                     || frm_hdr
                         .bru
                         .as_ref()
@@ -3199,14 +3202,16 @@ pub fn init_frame(
                     ref_poc[tip_ref[1 - o] as usize],
                     ref_poc[tip_ref[o] as usize],
                 ) < 0) as u8;
-                let n_mfmvs = rf.n_mfmvs as usize;
-                rf.mfmv[n_mfmvs] = MfmvRef {
-                    r#ref: tip_ref[1 - o] as u8,
-                    tgt: tip_ref[o],
-                    dir,
-                };
-                rf.n_mfmvs += 1;
-                ref_done[tip_ref[1 - o] as usize][dir as usize] = 1;
+                let source = tip_ref[1 - o] as usize;
+                if ref_done[source][dir as usize] == 0 {
+                    rf.mfmv[rf.n_mfmvs as usize] = MfmvRef {
+                        r#ref: source as u8,
+                        tgt: tip_ref[o],
+                        dir,
+                    };
+                    rf.n_mfmvs += 1;
+                    ref_done[source][dir as usize] = 1;
+                }
             }
 
             // dav2d 7da21559: reduced_ref_frame_mvs_mode keeps a single
@@ -3361,45 +3366,38 @@ pub fn init_frame(
                 }
             }
 
-            for n in 0..7 {
-                if ref_done[n][0] != 0 || ref_done[n][1] != 0 {
-                    rf.mfmv_mask |= 1 << n;
-                }
-            }
-
             for n in 0..rf.n_mfmvs as usize {
-                let rpoc = ref_poc[rf.mfmv[n].r#ref as usize];
+                let source = rf.mfmv[n].r#ref as usize;
+                rf.mfmv_mask |= 1 << source;
+                let rpoc = ref_poc[source];
                 let diff1 = get_poc_diff(rpoc, frm_hdr.display_order_hint);
-                if diff1.abs() > 31 {
-                    rf.mfmv_ref2cur[n] = INVALID_REF2CUR;
-                } else {
-                    rf.mfmv_ref2cur[n] = diff1 as i8;
-                    for m in 0..7 {
-                        let rrpoc = ref_ref_poc[rf.mfmv[n].r#ref as usize][m];
-                        let diff2 = get_poc_diff(rpoc, rrpoc);
-                        rf.mfmv_ref2ref[n][m] = if ((diff2 + 31) as u32) < 63 {
-                            diff2 as i8
-                        } else {
-                            INVALID_REF2CUR
-                        };
-                        // startRefMap excludes the source hint and any
-                        // padding outside the current reference list.
-                        rf.mfmv_ref2idx[n][m] = ref_poc[..n_refs]
-                            .iter()
-                            .position(|&hint| rrpoc != rpoc && hint == rrpoc)
-                            .map_or(-1, |i| i as i8);
-                        let d1 = rf.mfmv_ref2cur[n] as i32;
-                        let d2 = rf.mfmv_ref2ref[n][m] as i32;
-                        let dv = DIV_MULT[imin(d2.abs(), 31) as usize] as i32;
-                        rf.mfmv_ref2sf[n][m][0] = imin(d1.abs(), 31) * dv;
-                        if (d1 < 0) ^ (d2 < 0) {
-                            rf.mfmv_ref2sf[n][m][0] *= -1;
-                        }
-                        let d3 = d1 - d2;
-                        rf.mfmv_ref2sf[n][m][1] = imin(d3.abs(), 31) * dv;
-                        if (d3 < 0) ^ (d2 > 0) {
-                            rf.mfmv_ref2sf[n][m][1] *= -1;
-                        }
+                debug_assert!(diff1.abs() <= MAX_FRAME_DISTANCE);
+                rf.mfmv_ref2cur[n] = diff1 as i8;
+                for m in 0..7 {
+                    let rrpoc = ref_ref_poc[source][m];
+                    let diff2 = get_poc_diff(rpoc, rrpoc);
+                    rf.mfmv_ref2ref[n][m] = if diff2.abs() <= MAX_FRAME_DISTANCE {
+                        diff2 as i8
+                    } else {
+                        INVALID_REF2CUR
+                    };
+                    // startRefMap excludes the source hint and any
+                    // padding outside the current reference list.
+                    rf.mfmv_ref2idx[n][m] = ref_poc[..n_refs]
+                        .iter()
+                        .position(|&hint| rrpoc != rpoc && hint == rrpoc)
+                        .map_or(-1, |i| i as i8);
+                    let d1 = rf.mfmv_ref2cur[n] as i32;
+                    let d2 = rf.mfmv_ref2ref[n][m] as i32;
+                    let dv = DIV_MULT[imin(d2.abs(), MAX_FRAME_DISTANCE) as usize] as i32;
+                    rf.mfmv_ref2sf[n][m][0] = imin(d1.abs(), MAX_FRAME_DISTANCE) * dv;
+                    if (d1 < 0) ^ (d2 < 0) {
+                        rf.mfmv_ref2sf[n][m][0] *= -1;
+                    }
+                    let d3 = d1 - d2;
+                    rf.mfmv_ref2sf[n][m][1] = imin(d3.abs(), MAX_FRAME_DISTANCE) * dv;
+                    if (d3 < 0) ^ (d2 > 0) {
+                        rf.mfmv_ref2sf[n][m][1] *= -1;
                     }
                 }
             }
@@ -4918,6 +4916,49 @@ mod tests {
             );
             assert_eq!(rf.mfmv[0].r#ref, expected);
             assert_eq!(rf.mfmv[1].r#ref, 1 - expected);
+        }
+    }
+
+    #[test]
+    fn ineligible_temporal_sources_do_not_consume_the_reduced_projection() {
+        use crate::headers::{FrameHeader, SequenceHeader};
+        let seq = SequenceHeader {
+            order_hint_n_bits: 8,
+            reduced_ref_frame_mvs_mode: 1,
+            ..Default::default()
+        };
+        let hdr = FrameHeader {
+            width: 64,
+            height: 64,
+            n_ref_frames: 2,
+            frame_offset: 5,
+            display_order_hint: 5,
+            tmvp_sample_step: 1,
+            use_ref_frame_mvs: 1,
+            motion_field_order: [0, 1, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let mut saved = [[0; 7]; 7];
+        saved[1][0] = 4;
+        // Ref 1 points to the past. Select it at +31, falling back to
+        // ref 0 at +32 or when the exact reference dimensions differed.
+        for (hint, available, expected) in [(36, true, 1), (37, true, 0), (36, false, 0)] {
+            let grids = std::array::from_fn(|i| (i == 0 || (i == 1 && available)).then(Vec::new));
+            let mut rf = make_default_frame();
+            init_frame(
+                &mut rf,
+                &seq,
+                &hdr,
+                &[4, hint, 0, 0, 0, 0, 0],
+                &saved,
+                &[1, 1, 0, 0, 0, 0, 0],
+                &grids,
+                false,
+                false,
+            );
+            assert_eq!(rf.n_mfmvs, 1);
+            assert_eq!(rf.mfmv[0].r#ref, expected);
+            assert_eq!(rf.mfmv_mask, 1 << expected);
         }
     }
 

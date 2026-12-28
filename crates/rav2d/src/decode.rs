@@ -4662,9 +4662,12 @@ fn reconstruct_and_store(
                 fc.refdist[i] = delta as i8;
                 fc.absrefdist[i] = delta.unsigned_abs() as u8;
                 fc.refdir[i] = (delta > 0) as u8;
-                if delta > 0
+                // §7.8 ranks future pictures by their full order. The
+                // clipped distance can tie distinct hints beyond +127.
+                if rpoc != crate::env::RESTRICTED_OH
+                    && rpoc > poc
                     && (furthest_future_refidx < 0
-                        || (fc.refdist[furthest_future_refidx as usize] as i32) < delta)
+                        || fc.refpoc[furthest_future_refidx as usize] < rpoc)
                 {
                     furthest_future_refidx = i as i32;
                 }
@@ -4681,16 +4684,16 @@ fn reconstruct_and_store(
         }
         // Reference temporal MVs (decode.c:5571-5589).
         if frame_hdr.use_ref_frame_mvs != 0 {
-            let bw = ((frame_hdr.width + 7) >> 3) << 1;
-            let bh = ((frame_hdr.height + 7) >> 3) << 1;
             for i in 0..active_refs {
                 let refidx = frame_hdr.refidx[i] as usize;
-                let ref_w = ((ref_coded_width[i] + 7) >> 3) << 1;
-                let ref_h = ((fc.refp[i].pic.as_ref().map(|p| p.p.h).unwrap_or(0) + 7) >> 3) << 1;
-                if c.refs[refidx].refmvs.is_some() && ref_w == bw && ref_h == bh {
+                // §7.9.1 requires equal frame dimensions, even when two
+                // different sizes round up to the same motion grid.
+                if fc.refp[i].frame_hdr.as_ref().is_some_and(|source| {
+                    source.is_inter_or_switch()
+                        && source.width == frame_hdr.width
+                        && source.height == frame_hdr.height
+                }) {
                     fc.ref_mvs[i] = c.refs[refidx].refmvs.clone();
-                } else {
-                    fc.ref_mvs[i] = None;
                 }
                 fc.refrefpoc[i] = c.refs[refidx].refpoc;
                 fc.refcnt[i] = fc.refp[i]
