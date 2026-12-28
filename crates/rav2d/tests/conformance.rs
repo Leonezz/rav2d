@@ -1988,21 +1988,14 @@ fn avmenc_vectors() -> Vec<PathBuf> {
     v
 }
 
-/// avmenc vectors rav2d does not decode yet, with what is missing. They stay
-/// out of the gates below and are reported by `avmenc_pending_report`; a
-/// vector leaves this list in the commit that makes it pass.
-const AVMENC_PENDING: &[(&str, &str)] = &[
-    // dav2d does not match avmdec on these either, so it cannot guide the port.
-    ("avmenc-resize.obu", "dav2d hangs on it; scaled references"),
+/// Vectors checked against avmdec, without the coding-order comparison
+/// against dav2d. Resize and tiled output also have per-plane AVM checks.
+const AVMENC_AVMDEC_ONLY: &[(&str, &str)] = &[
+    ("avmenc-resize.obu", "dav2d hangs on scaled references here"),
     (
         "avmenc-tilesnolf.obu",
-        "disable_loopfilters_across_tiles is parsed but no filter honours it yet",
+        "dav2d cannot decode multi-tile streams",
     ),
-];
-
-/// Vectors where rav2d follows avm and dav2d does not: only avmdec's md5 is
-/// checked, the frame-by-frame comparison against dav2d is skipped.
-const AVMENC_AVMDEC_ONLY: &[(&str, &str)] = &[
     (
         "avmenc-unitsb.obu",
         "dav2d reads the GDF adaptive bit only for frames over 128px; avm counts units",
@@ -2027,14 +2020,6 @@ const AVMENC_AVMDEC_ONLY: &[(&str, &str)] = &[
         "dav2d cannot decode multi-tile streams",
     ),
 ];
-
-fn avmenc_pending(path: &std::path::Path) -> Option<&'static str> {
-    let name = path.file_name()?.to_str()?;
-    AVMENC_PENDING
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, why)| *why)
-}
 
 /// rav2d's displayed frames against avmdec's md5 in `<clip>.md5`.
 fn avmdec_md5_failures(path: &PathBuf) -> Vec<String> {
@@ -2074,14 +2059,14 @@ fn avmenc_failures(path: &PathBuf) -> Vec<String> {
     failures
 }
 
-/// Every avmenc vector not listed as pending matches avmdec's md5 and is
+/// Every avmenc vector matches avmdec's md5 and is
 /// bit-exact against dav2d on every coding-order frame (except AVMENC_AVMDEC_ONLY).
 #[test]
 fn avmenc_vectors_bit_exact() {
     let vectors = avmenc_vectors();
     assert!(!vectors.is_empty(), "no avmenc vectors found");
     let mut all = Vec::new();
-    for path in vectors.iter().filter(|p| avmenc_pending(p).is_none()) {
+    for path in &vectors {
         let name = path.file_name().unwrap().to_string_lossy();
         for f in avmenc_failures(path) {
             all.push(format!("{name}: {f}"));
@@ -2092,28 +2077,148 @@ fn avmenc_vectors_bit_exact() {
     }
 }
 
-/// What the pending avmenc vectors still get wrong.
+/// AVM v1.0.0 (966a7d7c), unmodified: `avmdec --threads=1 --rawvideo clip.obu`.
+/// Split each displayed 8-bit I420 frame into packed Y, U and V, rounding
+/// both chroma dimensions up (the resize vector displays 43x43). Hash each
+/// plane separately in output order, including the final delayed pictures.
+/// These streams have no reliable dav2d comparison.
 #[test]
-#[ignore = "report on the vectors in AVMENC_PENDING, run with --ignored --nocapture"]
-fn avmenc_pending_report() {
-    for path in avmenc_vectors() {
-        let Some(why) = avmenc_pending(&path) else {
-            continue;
-        };
-        let name = path.file_name().unwrap().to_string_lossy();
-        let failures = avmenc_failures(&path);
-        eprintln!(
-            "{name} ({why}): {}",
-            if failures.is_empty() {
-                "passes now"
-            } else {
-                "fails"
+fn bit_exact_avm_resize_and_tiles() {
+    fn check(clip: &str, w: i32, h: i32, expected: &[[&str; 3]]) {
+        let path = data(clip);
+        for threads in [1, 4] {
+            let frames = decode_threaded_output(&path, threads, true, false);
+            assert_eq!(frames.len(), expected.len(), "{clip}, {threads} threads");
+            for (i, (frame, planes)) in frames.iter().zip(expected).enumerate() {
+                assert_eq!(
+                    (frame.w, frame.h, frame.bpc, frame.layout),
+                    (w, h, 8, rav2d::PixelLayout::I420 as i32),
+                    "{clip}, {threads} threads, display {i}"
+                );
+                for (pl, (plane, &digest)) in frame.planes.iter().zip(planes).enumerate() {
+                    let mut hash = Md5::new();
+                    hash.update(plane);
+                    assert_eq!(
+                        hash.finish(),
+                        digest,
+                        "{clip}, {threads} threads, display {i}, plane {pl}"
+                    );
+                }
             }
-        );
-        for f in failures.iter().take(4) {
-            eprintln!("    {f}");
         }
     }
+
+    check(
+        "avmenc/avmenc-resize.obu",
+        43,
+        43,
+        &[
+            [
+                "4468876a2bc2ba0e2537d4e3f4939161",
+                "5814a2cfe4ec682440c87576ad30bfb8",
+                "3954f4226d1a6e378036e687e1576b52",
+            ],
+            [
+                "0ddb00baaf7e88d84c0f0ac1f8fe4701",
+                "460c82f27615256b74d244c5b426eef6",
+                "27f0ec43d27fba27e46f907251589fe5",
+            ],
+            [
+                "3e5d62a90af950320744561db1131606",
+                "eefeb8956ae08787eca8cb62cab251f9",
+                "a496d5992c0578cb45b62f6847690d73",
+            ],
+            [
+                "4490ac40ba475baafeab8d14edad7a81",
+                "f66e3074699e28c9b9c39429ac54b878",
+                "e6d83ec811c9bf083ac3fc7bb44e96ce",
+            ],
+            [
+                "6fda995bb23483295fd166f44ccefe55",
+                "48cd7b03f758377ae33928bf7f3e5080",
+                "39a3480b1d311089b8dfdb11c9bad8f6",
+            ],
+            [
+                "06def8b218675c10f0a957cfd72effa8",
+                "475a1194e4297c9cfffedc1b241cbb81",
+                "7f93cf8f9e6d9f508e61e542164a7421",
+            ],
+            [
+                "aa19b60279b81473feb881318311b551",
+                "0da890597ddb6f049b779b33f694edd1",
+                "fb693661fee3ef9cf118d897d9efb50a",
+            ],
+            [
+                "303e43c99c360b7d2315896d9c0d8974",
+                "c2dd666b096db6451a11e62836ce40a0",
+                "02d97b38b3b67d2efa8c44d1a6490e34",
+            ],
+            [
+                "e5ac60dfb17cd3990cb81fd4519030d3",
+                "7b5a4f7688032f7c791d14204db5fcd1",
+                "3d9b5c415b184f51b580368609ef0942",
+            ],
+            [
+                "0688aaea25bbb20d997da01e376a3789",
+                "7cfe5f3401de2071c0115030ff9ecb40",
+                "52c298350efc915cef5a06dcc054afa9",
+            ],
+        ],
+    );
+    check(
+        "avmenc/avmenc-tilesnolf.obu",
+        128,
+        128,
+        &[
+            [
+                "4a2e9bf8378f486c9383b5fed74a22d1",
+                "32a8861db6c1a7a5ea2c9fa2ad6141e5",
+                "9582a37880878453bb0884f7d82274da",
+            ],
+            [
+                "4d2236e9aa6a37d0a5d42b14ad1d3c74",
+                "be763026e4487451cadfd7aa413c74ec",
+                "c7d1996cdb22cdafd7a72fbd158765fd",
+            ],
+            [
+                "b82ddad4cd5554b22f20296380514de3",
+                "7f637e65332e75cb67702b15104925e4",
+                "08f55f653061857ea6cd5a069b047b3f",
+            ],
+            [
+                "8d064031e39cf10cd0cdd678bfe2c3cb",
+                "a7573ab85baa788d55c15fce90a62732",
+                "08fae8c3ae0857afa063fbb946399ebc",
+            ],
+        ],
+    );
+    check(
+        "cov-multitile-416x240.obu",
+        416,
+        240,
+        &[
+            [
+                "b03353382a4d4ba32217c40bc14711d2",
+                "d80c1dcf60b0034c3229fabcbc11d249",
+                "1185dd6a6a2075f453d1c8c92d890327",
+            ],
+            [
+                "9b74bad9eba8e09b2d7a0ea505682451",
+                "7023154250fcf6071ccfa272dca61477",
+                "3e94ff4e261c7357bb11e1f4eb728990",
+            ],
+            [
+                "55d3c13e0f6366dc5b366ec139f2e9a4",
+                "62b6cd891dcf783eaf613415ce8358c6",
+                "52b93d0a52393442d2295f4cde9439bc",
+            ],
+            [
+                "aa58f941a25ecb960224f55e571e8a37",
+                "1a312ad85b4bfdb108ae893805ab7b02",
+                "7b6d6ee1ec56c1b3cdc94adbd3f297d6",
+            ],
+        ],
+    );
 }
 
 /// Debug helper: the full-clip comparison against dav2d for one clip, printed
@@ -2207,8 +2312,8 @@ fn bit_exact_full_clip_sweep() {
 /// back as a valid candidate pointing at reference 0. A later frame then picked
 /// that up as its highest-weighted candidate and predicted from the wrong place.
 ///
-/// The multi-tile vector (`cov-multitile-416x240.obu`) is still not a bit-exact
-/// gate; see `coverage_known_limitations`.
+/// The multi-tile vector is checked against AVM in
+/// `bit_exact_avm_resize_and_tiles`.
 #[test]
 fn bit_exact_coverage_sweep() {
     let mut checked = 0;
@@ -2245,23 +2350,18 @@ fn bit_exact_coverage_sweep() {
     assert!(checked > 0, "no coverage vectors available");
 }
 
-/// Smoke gate for the coverage vectors: rav2d must DECODE them without panicking.
-/// For the two vectors that fully reconstruct (monochrome 4:0:0 and the 4:2:0
-/// keyframe) the first (intra) frame must have the right geometry/layout — I400
-/// must carry no chroma planes. The multi-tile vector is `require_frames=false`:
-/// both rav2d and dav2d's single-pass decoders desync on its keyframe entropy
-/// stream (see `coverage_known_limitations`), so we only require that rav2d fails
-/// GRACEFULLY (no panic) rather than that it produces a frame.
+/// Smoke gate: all coverage vectors must produce a frame of the correct
+/// geometry and layout. I400 must carry no chroma planes.
 #[test]
 fn coverage_decode_no_panic() {
-    // (clip, expected width, height, dav2d pixel layout: 0=I400, 1=I420, require_frames)
+    // (clip, expected width, height, dav2d pixel layout: 0=I400, 1=I420)
     let cases = [
-        ("cov-420-128x128.obu", 128, 128, 1, true),
-        ("cov-monochrome-128x128.obu", 128, 128, 0, true),
-        ("cov-multitile-416x240.obu", 416, 240, 1, false),
+        ("cov-420-128x128.obu", 128, 128, 1),
+        ("cov-monochrome-128x128.obu", 128, 128, 0),
+        ("cov-multitile-416x240.obu", 416, 240, 1),
     ];
     let mut checked = 0usize;
-    for (clip, w, h, layout, require_frames) in cases {
+    for (clip, w, h, layout) in cases {
         let path = data(clip);
         if !path.exists() {
             eprintln!("skip: {path:?} not found");
@@ -2270,13 +2370,6 @@ fn coverage_decode_no_panic() {
         checked += 1;
         // rav2d_decode must return (no panic) for every vector.
         let got = rav2d_decode(&path);
-        if !require_frames {
-            eprintln!(
-                "{clip}: decoded gracefully ({} frame(s), no panic)",
-                got.len()
-            );
-            continue;
-        }
         assert!(!got.is_empty(), "{clip}: rav2d produced no frames");
         let f0 = &got[0];
         assert_eq!(
@@ -2297,24 +2390,11 @@ fn coverage_decode_no_panic() {
     );
 }
 
-/// Documents (and pins, via `#[ignore]`) the one coverage vector that is NOT a
-/// bit-exact gate:
-///
-/// * `cov-multitile-416x240.obu` — the keyframe entropy stream desyncs at luma tx
-///   bx=64 by=4 (an out-of-range eob, `INT_MIN`) under single-pass decode. dav2d
-///   hits the identical desync at the identical block/MSAC state; its 2-pass task
-///   decoder merely swallows the error (the PASS_ENTROPY return is ignored in
-///   `decode.c`), so dav2d emits a partial keyframe whose pixels are not even
-///   stable across its own thread configs (MT vs `--threads 1` MD5s differ). The
-///   vector is therefore not bit-exact-matchable; it remains for the no-panic
-///   smoke gate above.
-///
-/// `cov-420-128x128.obu` used to be listed here as an entropy desync on its inter
-/// frames. It was neither: the entropy stream stayed in sync throughout, and the
-/// damage was two blocks of frame 2 predicted from a stale temporal MV candidate.
-/// It is a bit-exact gate now, in `bit_exact_coverage_sweep`.
+/// Diagnostic for the separate dav2d comparison. Its single-pass decoder
+/// loses entropy sync on the multi-tile keyframe and its threaded output
+/// can vary. The independent AVM display-order gate runs unconditionally.
 #[test]
-#[ignore = "cov-multitile: encoder-side single-pass desync, dav2d is non-deterministic on it too; see doc comment"]
+#[ignore = "dav2d is non-deterministic on cov-multitile"]
 fn coverage_known_limitations() {
     for clip in ["cov-multitile-416x240.obu"] {
         let path = data(clip);
@@ -2885,11 +2965,7 @@ fn mt_matches_single_thread() {
                 .collect()
         })
         .unwrap_or_default();
-    clips.extend(
-        avmenc_vectors()
-            .into_iter()
-            .filter(|p| avmenc_pending(p).is_none()),
-    );
+    clips.extend(avmenc_vectors());
     clips.sort();
     let data_clips = ["hbd-10bit-128x128-intra.obu", "hbd-10bit-128x128-8f.obu"];
 
