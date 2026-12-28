@@ -12,22 +12,16 @@ use crate::levels::{
 use std::fmt;
 use std::sync::Arc;
 
+mod sample;
+pub use crate::headers::FilterMode;
+pub use sample::{SamplePlan, SampleTap};
+
 /// A native block motion vector in eighths of a luma sample. A scaled
 /// reference additionally requires coordinate scaling during prediction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Translation {
     pub dx_8: i32,
     pub dy_8: i32,
-}
-
-/// The source sample of a single-reference integer-pel prediction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IntegerSample {
-    /// Coded reference coordinates. The decoded 8-aligned overhang belongs
-    /// to the reference even if it is unavailable in a cropped output.
-    pub at: (u32, u32),
-    /// Requested coordinates before edge extension, if extension was needed.
-    pub extended_from: Option<(i32, i32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,9 +71,15 @@ pub struct Block {
     pub intra_mode: Option<u8>,
     /// Inter mode before any implicit optical-flow refinement (§5.20.7.6).
     pub inter_mode: Option<u8>,
+    /// Resolved filter selector for a simple single-reference translation.
+    /// Use [BlockMap::sample_at] for the actual per-plane kernel and reads.
+    pub interpolation_filter: Option<FilterMode>,
     /// Local inter references only. Neither IBC nor TIP names a normal slot.
     pub references: [Option<BlockReference>; 2],
 }
+
+// Keep the selector in existing padding, including on 32-bit targets.
+const _: () = assert!(size_of::<Block>() <= 64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockMapError {
@@ -111,10 +111,12 @@ struct Storage {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Chroma {
+struct Sampling {
+    bit_depth: u8,
     ss_hor: u8,
     ss_ver: u8,
-    unfiltered: [bool; 2],
+    // One bit for each unfiltered, available plane.
+    unfiltered: u8,
 }
 
 /// A complete map. Cloning shares the index and block storage.
@@ -124,7 +126,7 @@ pub struct BlockMap {
     pub coded_height: u32,
     /// Superblock side length in luma samples.
     pub sb_size: u32,
-    chroma: Option<Chroma>,
+    sampling: Sampling,
     storage: Arc<Storage>,
 }
 
@@ -169,26 +171,23 @@ impl BlockMap {
         Some((address, self.blocks().get((address & INDEX_MASK) as usize)?))
     }
 
-    /// Return the owning luma leaf and a single unscaled, unweighted
-    /// translation read without residuals, loop filtering or output grain.
+    /// Return the owning luma leaf and an unscaled, unweighted translation
+    /// plan without residuals, loop filtering or output grain.
     /// Inputs and returned coordinates use coded plane samples (0 = Y,
     /// 1 = Cb, 2 = Cr). The leaf's MV is still in eighths of a luma sample.
     /// Requires an 8- or 10-bit reconstruction. A chroma block shared across
     /// different luma leaves has no single owner and is not reported.
-    pub fn integer_sample_at(
-        &self,
-        plane: usize,
-        x: u32,
-        y: u32,
-    ) -> Option<(&Block, IntegerSample)> {
+    /// Fractional interpolation is limited to unsplit MC units (up to
+    /// 64x64 luma samples).
+    pub fn sample_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, SamplePlan)> {
+        let s = self.sampling;
+        if plane >= 3 || s.unfiltered & (1 << plane) == 0 {
+            return None;
+        }
         let (sx, sy, flag) = if plane == 0 {
             (0, 0, PLAIN_LUMA)
         } else {
-            let c = self.chroma?;
-            if !*c.unfiltered.get(plane - 1)? {
-                return None;
-            }
-            (i32::from(c.ss_hor), i32::from(c.ss_ver), PLAIN_CHROMA)
+            (i32::from(s.ss_hor), i32::from(s.ss_ver), PLAIN_CHROMA)
         };
         let (address, block) = self.entry(x.checked_mul(1 << sx)?, y.checked_mul(1 << sy)?)?;
         if address & flag == 0 {
@@ -197,21 +196,18 @@ impl BlockMap {
         let mv = block.references[0]?.translation?;
         let (dx, mx) = crate::decode::unscaled_axis(x as i32, mv.dx_8, sx);
         let (dy, my) = crate::decode::unscaled_axis(y as i32, mv.dy_8, sy);
-        if mx != 0 || my != 0 {
-            return None;
-        }
         // The index spans exactly fc.bw * fc.bh, including padding.
         let width = self.storage.stride;
         let height = self.storage.cells.len() / width;
-        let u = crate::decode::emulated_axis(dx, (4 * width) >> sx) as u32;
-        let v = crate::decode::emulated_axis(dy, (4 * height) >> sy) as u32;
-        Some((
+        let plan = SamplePlan::new(
             block,
-            IntegerSample {
-                at: (u, v),
-                extended_from: ((u as i32, v as i32) != (dx, dy)).then_some((dx, dy)),
-            },
-        ))
+            s.bit_depth,
+            [dx, dy],
+            [mx as u8, my as u8],
+            [(4 * width) >> sx, (4 * height) >> sy],
+            [block.width >> sx, block.height >> sy],
+        )?;
+        Some((block, plan))
     }
 
     /// Shared allocation in bytes, including both vector capacities and Arc
@@ -235,8 +231,7 @@ struct Builder {
     max_blocks: usize,
     global_warp: [u8; REFS_PER_FRAME],
     scaled: [bool; REFS_PER_FRAME],
-    unfiltered_luma: bool,
-    chroma: Option<Chroma>,
+    sampling: Sampling,
     plain: u32,
 }
 
@@ -248,9 +243,7 @@ impl Capture {
     /// Only the actual single-reference MC branch can mark a leaf. Split
     /// reconstruction units share the same leaf's mode, reference and MV.
     pub(crate) fn plain_luma(&mut self) {
-        if let Ok(builder) = &mut self.0
-            && builder.unfiltered_luma
-        {
+        if let Ok(builder) = &mut self.0 {
             builder.plain |= PLAIN_LUMA;
         }
     }
@@ -298,6 +291,7 @@ impl Capture {
             prediction: Prediction::Intra,
             intra_mode: None,
             inter_mode: compound_mode,
+            interpolation_filter: None,
             references: [None; 2],
         };
         let result = block
@@ -310,7 +304,7 @@ impl Capture {
 
     pub(crate) fn finish(self, frame: &FrameHeader) -> Result<BlockMap, BlockMapError> {
         let Builder {
-            storage, chroma, ..
+            storage, sampling, ..
         } = self.0?;
         if storage.cells.contains(&EMPTY) {
             return Err(BlockMapError::Inconsistent);
@@ -319,7 +313,7 @@ impl Capture {
             coded_width: frame.width as u32,
             coded_height: frame.height as u32,
             sb_size: 64 << frame.sb128,
-            chroma,
+            sampling,
             storage: Arc::new(storage),
         })
     }
@@ -356,12 +350,15 @@ impl Builder {
         // §§7.17–7.21. Chroma deblocking, CCSO and restoration are selected
         // per plane. A luma translation says nothing about chroma BAWP.
         let restore = crate::decode::compute_restore_planes(header);
-        let unfiltered = |plane: usize| {
-            matches!(fc.cur_pic.p.bpc, 8 | 10)
+        let unfiltered = |plane: usize, deblock_off: bool| {
+            let enabled = deblock_off
+                && matches!(fc.cur_pic.p.bpc, 8 | 10)
+                && (plane == 0 || fc.cur_pic.p.layout != PixelLayout::I400)
                 && !grain
                 && header.cdef.enabled == 0
                 && header.ccso.p[plane].enabled == 0
-                && restore & (1 << plane) == 0
+                && restore & (1 << plane) == 0;
+            u8::from(enabled) << plane
         };
         Ok(Self {
             storage: Storage {
@@ -372,15 +369,14 @@ impl Builder {
             max_blocks,
             global_warp: fc.gmv_warp_allowed,
             scaled: std::array::from_fn(|i| fc.svc[i].iter().any(|axis| axis.scale != 0)),
-            unfiltered_luma: header.deblock.level_y == [0; 2] && unfiltered(0),
-            chroma: (fc.cur_pic.p.layout != PixelLayout::I400).then_some(Chroma {
+            sampling: Sampling {
+                bit_depth: fc.cur_pic.p.bpc as u8,
                 ss_hor: fc.ss_hor as u8,
                 ss_ver: fc.ss_ver as u8,
-                unfiltered: [
-                    header.deblock.level_u == 0 && unfiltered(1),
-                    header.deblock.level_v == 0 && unfiltered(2),
-                ],
-            }),
+                unfiltered: unfiltered(0, header.deblock.level_y == [0; 2])
+                    | unfiltered(1, header.deblock.level_u == 0)
+                    | unfiltered(2, header.deblock.level_v == 0),
+            },
             plain: 0,
         })
     }
@@ -512,6 +508,12 @@ impl Block {
         } else {
             Inter
         };
+        if self.prediction == Inter && self.references[1].is_none() {
+            use FilterMode::*;
+            self.interpolation_filter = [Regular8Tap, Smooth8Tap, Sharp8Tap, Bilinear]
+                .get(inter.filter as usize)
+                .copied();
+        }
         if matches!(self.prediction, Inter | InterIntra | BruCopy) {
             for (i, reference) in self.references.iter_mut().enumerate() {
                 if let Some(r) = reference {

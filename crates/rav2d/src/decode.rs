@@ -9875,11 +9875,12 @@ fn bawp_plane<BD: crate::pixel::BitDepth>(
 }
 
 /// §§7.13.3.17–18. Split the signed MV into whole component samples and
-/// a non-negative phase, preserving the native eighth-luma-sample units.
+/// a non-negative sixteenth-sample filter phase on the selected plane.
 #[inline]
 pub(crate) fn unscaled_axis(origin: i32, mv: i32, subsampled: i32) -> (i32, i32) {
     let shift = 3 + subsampled;
-    (origin + (mv >> shift), mv & ((1 << shift) - 1))
+    let phase = (mv & ((1 << shift) - 1)) << (subsampled == 0) as i32;
+    (origin + (mv >> shift), phase)
 }
 
 #[inline]
@@ -9972,8 +9973,6 @@ fn inter_mc_plane_8bpc<BD: crate::pixel::BitDepth>(
 
     let w = (bw4 * h_mul) as usize;
     let h = (bh4 * v_mul) as usize;
-    let mxf = mx << (plss_hor == 0) as i32;
-    let myf = my << (plss_ver == 0) as i32;
     // dav2d b->filter: 0=REGULAR,1=SMOOTH,2=SHARP -> 8tap filter_type; 3=BILINEAR.
     let is_bilin = filter == 3;
 
@@ -10020,8 +10019,8 @@ fn inter_mc_plane_8bpc<BD: crate::pixel::BitDepth>(
                 src_stride,
                 w,
                 h,
-                mxf,
-                myf,
+                mx,
+                my,
             );
         } else {
             crate::mc_neon::put_8tap_8bpc(
@@ -10032,8 +10031,8 @@ fn inter_mc_plane_8bpc<BD: crate::pixel::BitDepth>(
                 src_stride,
                 w,
                 h,
-                mxf,
-                myf,
+                mx,
+                my,
                 filter as i32,
             );
         }
@@ -10046,8 +10045,8 @@ fn inter_mc_plane_8bpc<BD: crate::pixel::BitDepth>(
             src_stride,
             w,
             h,
-            mxf,
-            myf,
+            mx,
+            my,
         );
     } else {
         crate::mc::put_8tap(
@@ -10059,8 +10058,8 @@ fn inter_mc_plane_8bpc<BD: crate::pixel::BitDepth>(
             src_stride,
             w,
             h,
-            mxf,
-            myf,
+            mx,
+            my,
             filter as i32,
         );
     }

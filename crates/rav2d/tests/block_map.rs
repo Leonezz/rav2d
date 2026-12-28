@@ -1,7 +1,8 @@
 #![cfg(feature = "block-map")]
 
 use rav2d::block_map::{
-    BlockMap, BlockMapError, BlockReference, IntegerSample, Prediction, Translation,
+    BlockMap, BlockMapError, BlockReference, FilterMode, Prediction, SamplePlan, SampleTap,
+    Translation,
 };
 use rav2d::{Data, Decoder, Picture, Rav2dError, Settings};
 
@@ -30,6 +31,20 @@ fn next(d: &mut Decoder) -> BlockMap {
     map
 }
 
+fn integer(plan: SamplePlan) -> SampleTap {
+    assert_eq!(plan.phase(), [0, 0]);
+    assert_eq!(plan.filter(), None);
+    assert_eq!(plan.tap_count(), 1);
+    let mut read = None;
+    let value = plan.predict(|tap| {
+        assert_eq!(tap.weights, [64, 64]);
+        assert!(read.replace(tap).is_none());
+        Some(205)
+    });
+    assert_eq!(value, Some(205));
+    read.unwrap()
+}
+
 fn same_pixels(a: &Picture, b: &Picture) {
     for plane in 0..3 {
         assert!(a.plane_rows_bytes(plane).eq(b.plane_rows_bytes(plane)));
@@ -49,7 +64,7 @@ fn native_leaves_and_ranked_references() {
     let ibc = key.at(32, 0).unwrap();
     assert_eq!(ibc.prediction, Prediction::IntraBlockCopy);
     assert_eq!(ibc.references, [None; 2]);
-    assert_eq!(key.integer_sample_at(0, 32, 0), None);
+    assert_eq!(key.sample_at(0, 32, 0), None);
     assert!(std::ptr::eq(key.blocks(), key.clone().blocks()));
 
     let hidden = next(&mut d);
@@ -84,7 +99,7 @@ fn native_leaves_and_ranked_references() {
             .all(|r| r.unwrap().translation.is_none())
     );
     let tip = next(&mut d);
-    assert_eq!(tip.integer_sample_at(0, 72, 120), None);
+    assert_eq!(tip.sample_at(0, 72, 120), None);
     let tip = tip.at(72, 120).unwrap();
     assert_eq!(tip.prediction, Prediction::Tip);
     assert_eq!(tip.references, [None; 2]);
@@ -235,16 +250,16 @@ fn inferred_bru_leaves_are_distinct_from_a_whole_frame_copy() {
     let map = map.unwrap();
     let leaf = map.at(192, 0).unwrap();
     assert_eq!((leaf.prediction, leaf.tile), (Prediction::BruCopy, 1));
-    assert_eq!(map.integer_sample_at(0, 192, 0), None);
-    assert_eq!(map.integer_sample_at(0, 32, 0).unwrap().1.at, (32, 0));
+    assert_eq!(map.sample_at(0, 192, 0), None);
+    assert_eq!(integer(map.sample_at(0, 32, 0).unwrap().1).at, (32, 0));
     assert_eq!(output.plane_row_u16(0, 0).unwrap()[32], 200);
     for (plane, value) in [(1, 312), (2, 424)] {
-        let (owner, read) = map.integer_sample_at(plane, 16, 0).unwrap();
+        let (owner, read) = map.sample_at(plane, 16, 0).unwrap();
         assert_eq!(Some(owner), map.at(32, 0));
-        assert_eq!(read.at, (16, 0));
+        assert_eq!(integer(read).at, (16, 0));
         assert_eq!(key.plane_row_u16(plane, 0).unwrap()[16], value);
         assert_eq!(output.plane_row_u16(plane, 0).unwrap()[16], value);
-        assert_eq!(map.integer_sample_at(plane, 96, 0), None);
+        assert_eq!(map.sample_at(plane, 96, 0), None);
     }
     assert_eq!(
         leaf.references[0],
@@ -271,8 +286,8 @@ fn scaled_reference_keeps_the_native_motion_vector() {
     assert_eq!(resized.coded_width, 64);
     let reference = resized.at(0, 0).unwrap().references[0].unwrap();
     assert!(reference.scaled);
-    assert_eq!(resized.integer_sample_at(0, 0, 0), None);
-    assert_eq!(resized.integer_sample_at(1, 0, 0), None);
+    assert_eq!(resized.sample_at(0, 0, 0), None);
+    assert_eq!(resized.sample_at(1, 0, 0), None);
     assert_eq!(
         reference.translation,
         Some(Translation { dx_8: 0, dy_8: 0 })
@@ -289,7 +304,7 @@ fn integer_luma_follows_signed_motion_and_reports_the_extended_edge() {
         let key = d.get_picture().unwrap();
         let filtered = next(&mut d);
         assert!(filtered.at(24, 24).unwrap().skip_txfm);
-        assert_eq!(filtered.integer_sample_at(0, 24, 24), None);
+        assert_eq!(filtered.sample_at(0, 24, 24), None);
         let (pic, map) = d.get_picture_with_blocks(LIMIT).unwrap();
         let map = map.unwrap();
         assert_eq!(pic.frame_hdr.as_ref().unwrap().frame_offset, 2);
@@ -299,19 +314,20 @@ fn integer_luma_follows_signed_motion_and_reports_the_extended_edge() {
         ] {
             let reference = map.at(x, y).unwrap().references[0].unwrap();
             assert_eq!((reference.ref_idx, reference.slot), (0, 0));
-            let (leaf, read) = map.integer_sample_at(0, x, y).unwrap();
+            let (leaf, read) = map.sample_at(0, x, y).unwrap();
             assert_eq!(Some(leaf), map.at(x, y));
-            assert_eq!(read, IntegerSample { at, extended_from });
+            let read = integer(read);
+            assert_eq!((read.at, read.extended_from), (at, extended_from));
             let (u, v) = read.at;
             assert_eq!(key.plane_row_u8(0, v as usize).unwrap()[u as usize], value);
             assert_eq!(pic.plane_row_u8(0, y as usize).unwrap()[x as usize], value);
         }
-        assert_eq!(map.integer_sample_at(0, 64, 0), None);
-        assert_eq!(map.integer_sample_at(0, 0, u32::MAX), None);
+        assert_eq!(map.sample_at(0, 64, 0), None);
+        assert_eq!(map.sample_at(0, 0, u32::MAX), None);
         // Both MVs are integer on the 4:2:0 grid, but these 4x8 and
         // 8x4 luma leaves share chroma with other prediction blocks.
-        assert_eq!(map.integer_sample_at(1, 2, 0), None);
-        assert_eq!(map.integer_sample_at(2, 8, 24), None);
+        assert_eq!(map.sample_at(1, 2, 0), None);
+        assert_eq!(map.sample_at(2, 8, 24), None);
     }
 }
 
@@ -328,7 +344,7 @@ fn chroma_uses_plane_coordinates_and_independent_filter_decisions() {
         let (picture, map) = d.get_picture_with_blocks(LIMIT).unwrap();
         let map = map.unwrap();
         for (plane, value) in [(1, 125), (2, 127)] {
-            let (block, read) = map.integer_sample_at(plane, 0, 8).unwrap();
+            let (block, read) = map.sample_at(plane, 0, 8).unwrap();
             assert_eq!(Some(block), map.at(0, 8));
             let r = block.references[0].unwrap();
             assert_eq!((r.ref_idx, r.slot), (2, 1));
@@ -339,16 +355,53 @@ fn chroma_uses_plane_coordinates_and_independent_filter_decisions() {
                     dy_8: 16
                 })
             );
+            let read = integer(read);
             assert_eq!(read.at, (14, 10));
             assert_eq!(read.extended_from, None);
             assert_eq!(source.plane_row_u8(plane, 10).unwrap()[14], value);
             assert_eq!(picture.plane_row_u8(plane, 8).unwrap()[0], value);
-            assert_eq!(map.integer_sample_at(plane, 0, 0), None); // fractional MV
-            assert_eq!(map.integer_sample_at(plane, 32, 0), None);
-            assert_eq!(map.integer_sample_at(plane, u32::MAX, 0), None);
+            // AVM 1.0.0, same slot. The 8x8 leaf uses a narrow horizontal kernel.
+            let (owner, plan) = map.sample_at(plane, 0, 0).unwrap();
+            assert_eq!(owner.references[0].unwrap().slot, 1);
+            assert_eq!(plan.filter(), Some(FilterMode::Regular8Tap));
+            assert_eq!(plan.phase(), [4, 10]);
+            assert_eq!(plan.reference_extent(), [32, 64]);
+            assert_eq!(plan.tap_count(), 64);
+            let mut taps = Vec::new();
+            let prediction = plan.predict(|tap| {
+                taps.push(tap);
+                let (x, y) = tap.at;
+                source
+                    .plane_row_u8(plane, y as usize)?
+                    .get(x as usize)
+                    .map(|&v| u16::from(v))
+            });
+            assert_eq!(taps.len(), 64);
+            assert_eq!(taps[0].at, (11, 0));
+            assert_eq!(taps[0].extended_from, Some((11, -1)));
+            assert_eq!(taps[8].at, (11, 0));
+            assert_eq!(taps[8].extended_from, None);
+            assert_eq!(taps[63].at, (18, 6));
+            assert!(taps.iter().any(|tap| tap.weights.contains(&0)));
+            assert!(taps.iter().any(|tap| tap.weights[0] < 0));
+            let avm = if plane == 1 { 120 } else { 127 };
+            assert_eq!(prediction, Some(u16::from(avm)));
+            assert_eq!(picture.plane_row_u8(plane, 0).unwrap()[0], avm);
+            assert_eq!(plan.predict(|_| Some(256)), None);
+            let mut reads = 0;
+            assert_eq!(
+                plan.predict(|_| {
+                    reads += 1;
+                    (reads < 11).then_some(128)
+                }),
+                None
+            );
+            assert_eq!(reads, 11);
+            assert_eq!(map.sample_at(plane, 32, 0), None);
+            assert_eq!(map.sample_at(plane, u32::MAX, 0), None);
         }
-        assert_eq!(map.integer_sample_at(0, 0, 8), None); // luma filtered
-        assert_eq!(map.integer_sample_at(usize::MAX, 0, 8), None);
+        assert_eq!(map.sample_at(0, 0, 8), None); // luma filtered
+        assert_eq!(map.sample_at(usize::MAX, 0, 8), None);
     }
 
     // Cr deblocking is active even though both source and result are 127.
@@ -364,10 +417,50 @@ fn chroma_uses_plane_coordinates_and_independent_filter_decisions() {
         assert_eq!(source.plane_row_u8(plane, 12).unwrap()[8], value);
         assert_eq!(picture.plane_row_u8(plane, 12).unwrap()[8], value);
     }
-    assert_eq!(map.integer_sample_at(1, 8, 12).unwrap().1.at, (8, 12));
-    assert_eq!(map.integer_sample_at(2, 8, 12), None);
+    assert_eq!(integer(map.sample_at(1, 8, 12).unwrap().1).at, (8, 12));
+    assert_eq!(map.sample_at(2, 8, 12), None);
     let mut mono = decoder(include_bytes!("data/cov-monochrome-128x128.obu"), 1, true);
-    assert_eq!(next(&mut mono).integer_sample_at(1, 0, 0), None);
+    assert_eq!(next(&mut mono).sample_at(1, 0, 0), None);
+}
+
+#[test]
+fn switchable_filters_are_resolved_per_leaf_before_the_map_is_released() {
+    use FilterMode::{Regular8Tap, Sharp8Tap, Smooth8Tap};
+    // AVM 1.0.0 Cb, display 6. The producers are displays 2, 4 and 9.
+    let mut d = decoder(include_bytes!("data/avmenc/avmenc-cfcdf0.obu"), 1, true);
+    let refs: Vec<_> = (0..7).map(|_| d.get_picture().unwrap()).collect();
+    let (output, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    let map = map.unwrap();
+    let checks = [
+        (16, 16, Regular8Tap, [15, 14], 3, 4, 119, 126),
+        (24, 0, Smooth8Tap, [5, 8], 2, 3, 122, 124),
+        (24, 12, Sharp8Tap, [3, 8], 1, 2, 129, 117),
+    ];
+    let plans = checks.map(|(x, y, filter, phase, slot, ..)| {
+        let (block, plan) = map.sample_at(1, x, y).unwrap();
+        assert_eq!(block.references[0].unwrap().slot, slot);
+        assert_eq!(plan.filter(), Some(filter));
+        assert_eq!(plan.phase(), phase);
+        plan
+    });
+    drop(map);
+    drop(d);
+    for ((x, y, _, _, _, picture, first, expected), plan) in checks.into_iter().zip(plans) {
+        let mut inputs = Vec::new();
+        let result = plan.predict(|tap| {
+            let (x, y) = tap.at;
+            let value = refs[picture].plane_row_u8(1, y as usize)?[x as usize];
+            inputs.push(value);
+            Some(u16::from(value))
+        });
+        assert_eq!(inputs.len(), 64);
+        assert_eq!(inputs[0], first);
+        assert_eq!(result, Some(u16::from(expected)));
+        assert_eq!(
+            output.plane_row_u8(1, y as usize).unwrap()[x as usize],
+            expected
+        );
+    }
 }
 
 #[test]
@@ -391,6 +484,6 @@ fn post_prediction_changes_exclude_even_coincident_samples() {
     for (x, before, after) in [(192, 95, 97), (220, 50, 50)] {
         assert_eq!(source.plane_row_u8(0, 192).unwrap()[x], before);
         assert_eq!(output.plane_row_u8(0, 192).unwrap()[x], after);
-        assert_eq!(map.integer_sample_at(0, x as u32, 192), None);
+        assert_eq!(map.sample_at(0, x as u32, 192), None);
     }
 }

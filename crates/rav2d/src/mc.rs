@@ -394,7 +394,7 @@ fn scaled_filter_precision(filter_type: i32) -> (i32, i32) {
     }
 }
 
-fn get_h_filter(mx: i32, filter_type: i32, w: usize) -> Option<[i8; 8]> {
+pub(crate) fn get_h_filter(mx: i32, filter_type: i32, w: usize) -> Option<[i8; 8]> {
     if mx == 0 {
         return None;
     }
@@ -408,7 +408,7 @@ fn get_h_filter(mx: i32, filter_type: i32, w: usize) -> Option<[i8; 8]> {
     Some(f)
 }
 
-fn get_v_filter(my: i32, filter_type: i32, h: usize) -> Option<[i8; 8]> {
+pub(crate) fn get_v_filter(my: i32, filter_type: i32, h: usize) -> Option<[i8; 8]> {
     if my == 0 {
         return None;
     }
@@ -499,11 +499,42 @@ pub fn put_8tap<BD: BitDepth>(
     my: i32,
     filter_type: i32,
 ) {
+    let fh = get_h_filter(mx, filter_type, w);
+    let fv = get_v_filter(my, filter_type, h);
+    put_8tap_filtered(
+        bd,
+        dst,
+        dst_stride,
+        src,
+        src_off,
+        src_stride,
+        w,
+        h,
+        filter_type,
+        fh,
+        fv,
+    );
+}
+
+// A one-sample query must select the filters for the original MC unit
+// before reducing the output to 1x1. Keep the rounding and clipping here.
+#[inline(always)]
+pub(crate) fn put_8tap_filtered<BD: BitDepth>(
+    bd: BD,
+    dst: &mut [BD::Pixel],
+    dst_stride: usize,
+    src: &[BD::Pixel],
+    src_off: usize,
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    filter_type: i32,
+    fh: Option<[i8; 8]>,
+    fv: Option<[i8; 8]>,
+) {
     let bits = 6 + (filter_type < 0) as i32;
     let intermediate_bits = intermediate_bits(bd);
     let intermediate_rnd = ((1 << bits) >> 1) + ((1 << (bits - intermediate_bits)) >> 1);
-    let fh = get_h_filter(mx, filter_type, w);
-    let fv = get_v_filter(my, filter_type, h);
     let ss = src_stride as isize;
 
     match (fh, fv) {
@@ -761,7 +792,7 @@ pub fn w_mask<BD: BitDepth>(
 }
 
 #[inline(always)]
-fn bilin(a: i32, b: i32, mxy: i32) -> i32 {
+pub(crate) fn bilin(a: i32, b: i32, mxy: i32) -> i32 {
     16 * a + mxy * (b - a)
 }
 
