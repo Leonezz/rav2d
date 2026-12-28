@@ -3444,6 +3444,34 @@ fn bit_exact_bridge_obus_with_layered_refresh_and_redisplay() {
     }
 }
 
+// AVM 1.0.0 --rawvideo --skip-film-grain. After the open key at
+// hint 8 the leading SEFs can still redisplay old slots. Keeping them
+// for the first regular picture changes the implicit list and desyncs
+// the tile data. The explicit variant includes a 32x32 bridge in slot 7.
+#[test]
+fn bit_exact_open_key_with_leading_redisplays_and_later_inter() {
+    for (name, coded_count, expected) in [
+        ("open-tip-sef.obu", 17, "17f736c2993ea150bd44750274d05600"),
+        ("open-bridge.obu", 18, "54815d2f29fca4f322763837158c6eb6"),
+    ] {
+        for threads in [1, 4] {
+            let frames = decode_threaded_output(&data(name), threads, false, false);
+            assert_eq!(frames.len(), 12, "{name}");
+            let mut output = Md5::new();
+            for frame in &frames {
+                for plane in &frame.planes {
+                    output.update(plane);
+                }
+            }
+            assert_eq!(output.finish(), expected, "{name} with {threads} threads");
+            // The last three regular frames are also reconstructed when
+            // implicit output is disabled. SEF does not refresh the map.
+            let coded = decode_threaded_output(&data(name), threads, false, true);
+            assert_eq!(coded.len(), coded_count, "{name}");
+        }
+    }
+}
+
 #[test]
 fn bit_exact_high_chroma_bridge_planes() {
     use rav2d::{Data, Decoder, Settings};

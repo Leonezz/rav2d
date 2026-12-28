@@ -427,8 +427,8 @@ pub struct DecoderContext {
     pub(crate) block_request: Option<crate::block_map::Request>,
 
     pub first_in_tu: bool,
-    /// §7.21.5 compares the unscaled OLK hint across all embedded layers.
-    pub open_limit: Option<i32>,
+    /// Reference and implicit output boundary of the open key.
+    pub open_key: Option<OpenKey>,
     /// Taken by the first frame header in a projected input packet.
     pub order_context: Option<crate::OrderHintContext>,
 
@@ -446,6 +446,32 @@ impl DecoderContext {
         self.n_tile_data = 0;
         self.n_tiles = 0;
         self.tile_header = None;
+    }
+}
+
+/// §§5.18.2, 7.4.4 and 7.21.5. Leading pictures can still see the old
+/// reference map. The first regular picture in a later TU closes that window.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct OpenKey {
+    pub limit: i32,
+    pub refreshed: u16,
+    pub long_term_ids: u128,
+}
+
+impl OpenKey {
+    pub fn survivors(self, refs: &[RefState; crate::headers::NUM_REF_FRAMES]) -> u16 {
+        let mut keep = self.refreshed;
+        for (i, slot) in refs.iter().enumerate() {
+            if slot
+                .p
+                .frame_hdr
+                .as_ref()
+                .is_some_and(|h| h.ltr_id >= 0 && self.long_term_ids & (1 << h.ltr_id) != 0)
+            {
+                keep |= 1 << i;
+            }
+        }
+        keep
     }
 }
 

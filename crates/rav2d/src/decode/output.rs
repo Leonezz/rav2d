@@ -81,29 +81,47 @@ pub(super) fn before_refresh(c: &mut DecoderContext, index: usize) {
 /// only after successful reconstruction. A failed frame cannot release them.
 pub(super) fn begin(c: &mut DecoderContext, hdr: &FrameHeader) {
     let first = std::mem::take(&mut c.first_in_tu);
-    if c.output_invisible_frames {
-        return;
-    }
-    let leading = matches!(
-        hdr.obu_type,
-        Some(ObuType::LeadingTileGrp | ObuType::LeadingTip | ObuType::LeadingSef)
-    );
-    if first && hdr.obu_type == Some(ObuType::ClosedLoopKf) {
+    let leading = hdr.obu_type.is_some_and(ObuType::leading);
+    let closed = hdr.obu_type == Some(ObuType::ClosedLoopKf);
+    let open = hdr.obu_type == Some(ObuType::OpenLoopKf);
+    let keep = if first && closed {
         flush(c);
-        c.open_limit = None;
+        c.open_key = None;
+        0
     } else if first
         && !leading
-        && let Some(limit) = c.open_limit.take()
+        && let Some(window) = c.open_key.take()
     {
-        release_while(c, |(hint, _)| hint < limit);
+        if !c.output_invisible_frames {
+            release_while(c, |(hint, _)| hint < window.limit);
+        }
+        window.survivors(&c.refs)
+    } else {
+        u16::MAX
+    };
+    if keep != u16::MAX {
+        for (i, slot) in c.refs.iter_mut().enumerate() {
+            if keep & (1 << i) == 0 && slot.p.frame_hdr.is_some() {
+                *slot = Default::default();
+            }
+        }
     }
-    if hdr.obu_type == Some(ObuType::OpenLoopKf)
-        || (!first
-            && !leading
-            && c.open_limit.is_some()
-            && (hdr.show_immediate != 0 || hdr.show_implicit != 0 || hdr.show_existing_frame != 0))
+    if open {
+        let window = c.open_key.get_or_insert_default();
+        window.long_term_ids |= hdr.long_term_ids;
+        window.limit = hdr.display_order_hint;
+        window.refreshed |= hdr.refresh_frame_flags;
+    } else if !first
+        && !leading
+        && let Some(window) = &mut c.open_key
     {
-        c.open_limit = Some(hdr.display_order_hint);
+        window.refreshed |= hdr.refresh_frame_flags;
+        if hdr.show_immediate != 0 || hdr.show_implicit != 0 || hdr.show_existing_frame != 0 {
+            window.limit = hdr.display_order_hint;
+        }
+    }
+    if c.output_invisible_frames {
+        return;
     }
     if hdr.restricted_prediction_switch {
         for i in 0..c.refs.len() {

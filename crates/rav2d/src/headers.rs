@@ -787,6 +787,8 @@ pub struct FrameHeader {
     pub derive_sef_order_hint: bool,
     pub existing_frame_idx: i8,
     pub ltr_id: i8,
+    /// Long-term picture IDs listed by this open key or RAS (§7.4.4).
+    pub long_term_ids: u128,
     pub frame_presentation_delay: u32,
     pub show_immediate: u8,
     pub show_implicit: u8,
@@ -846,17 +848,29 @@ pub struct FrameHeader {
 impl SequenceHeader {
     /// §5.18.2 and §7.8 use the current picture's direct dependencies.
     /// The self bit can be absent even when the layer itself is present.
+    pub(crate) fn reference_layers(&self, temporal: u8, embedded: u8) -> (u8, u8) {
+        let m = usize::from(embedded);
+        let t = usize::from(temporal);
+        if m >= self.mlayer_dependencies.len() || t >= self.tlayer_dependencies[m].len() {
+            return (0, 0);
+        }
+        let mut allowed_t = u8::MAX >> (7 - temporal);
+        let mut allowed_m = u8::MAX >> (7 - embedded);
+        if self.tlayer_dependency_present {
+            allowed_t &= self.tlayer_dependencies[m][t];
+        }
+        if self.mlayer_dependency_present {
+            allowed_m &= self.mlayer_dependencies[m];
+        }
+        (allowed_t, allowed_m)
+    }
+
     pub(crate) fn allows_reference(&self, current: &FrameHeader, source: &FrameHeader) -> bool {
-        let m = usize::from(current.mlayer_id);
-        let t = usize::from(current.tlayer_id);
-        m < self.mlayer_dependencies.len()
-            && t < self.tlayer_dependencies[m].len()
-            && source.mlayer_id <= current.mlayer_id
-            && source.tlayer_id <= current.tlayer_id
-            && (!self.mlayer_dependency_present
-                || self.mlayer_dependencies[m] & (1 << source.mlayer_id) != 0)
-            && (!self.tlayer_dependency_present
-                || self.tlayer_dependencies[m][t] & (1 << source.tlayer_id) != 0)
+        let (t, m) = self.reference_layers(current.tlayer_id, current.mlayer_id);
+        source.tlayer_id < 8
+            && source.mlayer_id < 8
+            && t & (1 << source.tlayer_id) != 0
+            && m & (1 << source.mlayer_id) != 0
     }
 
     /// §5.4.1 MLayerPresenceMap is the transitive closure of the declared
@@ -878,6 +892,15 @@ impl SequenceHeader {
             }
         }
         active & (1 << switch) != 0
+    }
+}
+
+impl ObuType {
+    pub(crate) fn leading(self) -> bool {
+        matches!(
+            self,
+            Self::LeadingTileGrp | Self::LeadingTip | Self::LeadingSef
+        )
     }
 }
 

@@ -251,7 +251,7 @@ impl Decoder {
             #[cfg(feature = "block-map")]
             block_request: None,
             first_in_tu: true,
-            open_limit: None,
+            open_key: None,
             order_context: None,
             n_tc,
         };
@@ -474,7 +474,7 @@ impl Decoder {
         self.ctx.refs = Default::default();
         self.ctx.frame_out.clear();
         self.ctx.first_in_tu = true;
-        self.ctx.open_limit = None;
+        self.ctx.open_key = None;
 
         self.ctx.discard_tile_groups();
         self.ctx.seq_hdr = None;

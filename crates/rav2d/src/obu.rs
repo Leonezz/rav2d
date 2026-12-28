@@ -1047,14 +1047,24 @@ fn read_refresh(gb: &mut GetBits, seq: &SequenceHeader, kind: FrameType) -> Resu
     Ok(1 << idx)
 }
 
-pub fn parse_frame_hdr(
+/// Derive a read-only view of the next reference map. A split header
+/// may still fail before its tiles arrive, so only commit in output::begin.
+enum HeaderAccess {
+    Projected(OrderHintContext),
+    Open {
+        first: bool,
+        window: crate::internal::OpenKey,
+    },
+}
+
+fn parse_frame_hdr(
     seqhdr: &SequenceHeader,
     refs: &[RefState; crate::headers::NUM_REF_FRAMES],
     multi_frame_hdr_seq_ids: &[Option<u8>; MAX_MFH_NUM],
     obu_type: ObuType,
     gb: &mut GetBits,
     layers: (u8, u8, u8),
-    view: Option<OrderHintContext>,
+    input: Option<HeaderAccess>,
 ) -> Result<FrameHeader> {
     use crate::levels::MotionMode;
     use crate::tables::{
@@ -1074,6 +1084,36 @@ pub fn parse_frame_hdr(
     {
         return Err(Rav2dError::InvalidData);
     }
+    // §§5.18.2, 7.4.4. In the open-key TU, a regular picture can
+    // explicitly import a listed long-term slot, but only refreshed
+    // slots participate in implicit ranking. The first regular picture
+    // in a later TU drops the old map before expanding its order hint.
+    let projected = matches!(input, Some(HeaderAccess::Projected(_)));
+    let (view, explicit, implicit) = match input {
+        None => (None, u16::MAX, u16::MAX),
+        Some(HeaderAccess::Projected(view)) => (Some(view), u16::MAX, u16::MAX),
+        Some(HeaderAccess::Open {
+            first: false,
+            window,
+        }) => (None, window.survivors(refs), window.refreshed),
+        Some(HeaderAccess::Open {
+            first: true,
+            window,
+        }) => {
+            let valid_slots = window.survivors(refs);
+            let (temporal_layers, embedded_layers) = seqhdr.reference_layers(layers.0, layers.1);
+            (
+                Some(OrderHintContext {
+                    valid_slots,
+                    temporal_layers,
+                    embedded_layers,
+                    restricted_references: 0,
+                }),
+                valid_slots,
+                valid_slots,
+            )
+        }
+    };
     let mut hdr = FrameHeader {
         obu_type: Some(obu_type),
         tlayer_id: layers.0,
@@ -1109,6 +1149,7 @@ pub fn parse_frame_hdr(
     if obu_type == ObuType::Bridge {
         let index = gb.get_bits(seqhdr.ref_frames_log2 as i32) as usize;
         if index >= usize::from(seqhdr.ref_frames)
+            || explicit & (1 << index) == 0
             || view.is_some_and(|v| v.valid_slots & (1 << index) == 0)
         {
             return Err(Rav2dError::InvalidData);
@@ -1152,6 +1193,7 @@ pub fn parse_frame_hdr(
         let source = slot.p.frame_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
         if source.invalidated_alias(index)
             || slot.restricted
+            || explicit & (1 << index) == 0
             || view.is_some_and(|v| v.valid_slots & (1 << index) == 0)
         {
             return Err(Rav2dError::InvalidData);
@@ -1186,7 +1228,6 @@ pub fn parse_frame_hdr(
 
     // §5.18.2. Imported long-term IDs are separate from the prediction
     // list. An open-loop key still has no inter reference positions.
-    let mut imports = [-1i8; 7];
     if seqhdr.reduced_still_picture_header {
         hdr.frame_type = FrameType::Key;
         hdr.show_immediate = 1;
@@ -1221,11 +1262,12 @@ pub fn parse_frame_hdr(
             }
             if matches!(obu_type, ObuType::Ras | ObuType::OpenLoopKf) {
                 let count = gb.get_bits(3) as usize;
-                for id in &mut imports[..count] {
-                    *id = gb.get_bits(bits) as i8;
-                    if i32::from(*id) == (1 << bits) - 1 {
+                for _ in 0..count {
+                    let id = gb.get_bits(bits);
+                    if id == (1 << bits) - 1 {
                         return Err(Rav2dError::InvalidData);
                     }
+                    hdr.long_term_ids |= 1 << id;
                 }
             }
         }
@@ -1268,7 +1310,7 @@ pub fn parse_frame_hdr(
                 view.is_none_or(|v| v.valid_slots & (1 << index) != 0)
                     && !source.invalidated_alias(index)
                     && source.ltr_id >= 0
-                    && imports.contains(&source.ltr_id)
+                    && hdr.long_term_ids & (1 << source.ltr_id) != 0
             }) {
                 hdr.refresh_frame_flags |= 1 << index;
             }
@@ -1295,13 +1337,14 @@ pub fn parse_frame_hdr(
             }
             for n in 0..hdr.n_ref_frames as usize {
                 hdr.refidx[n] = gb.get_bits(seqhdr.ref_frames_log2 as i32) as i8;
-                if hdr.refidx[n] as u8 >= seqhdr.ref_frames {
+                if hdr.refidx[n] as u8 >= seqhdr.ref_frames || explicit & (1 << hdr.refidx[n]) == 0
+                {
                     return Err(Rav2dError::InvalidData);
                 }
             }
         } else {
             implicit_refs = true;
-            hdr.n_ref_frames = get_ref_frames(&mut hdr, seqhdr, refs, false) as u8;
+            hdr.n_ref_frames = get_ref_frames(&mut hdr, seqhdr, refs, false, implicit) as u8;
         }
     }
 
@@ -1309,7 +1352,7 @@ pub fn parse_frame_hdr(
 
     if hdr.is_inter_or_switch() {
         if implicit_refs {
-            hdr.n_ref_frames = get_ref_frames(&mut hdr, seqhdr, refs, true) as u8;
+            hdr.n_ref_frames = get_ref_frames(&mut hdr, seqhdr, refs, true, implicit) as u8;
         }
         let poc = hdr.display_order_hint;
         for n in 0..hdr.n_ref_frames as usize {
@@ -1318,7 +1361,7 @@ pub fn parse_frame_hdr(
             if !seqhdr.allows_reference(&hdr, refhdr) {
                 return Err(Rav2dError::InvalidData);
             }
-            if view.is_none()
+            if !projected
                 && (slot.restricted
                     || (hdr.restricted_prediction_switch
                         && seqhdr.affected_by_switch(refhdr.mlayer_id, hdr.mlayer_id)))
@@ -2235,7 +2278,7 @@ pub fn parse_frame_hdr(
                 }
             }
             for i in 0..hdr.n_ref_frames as usize {
-                if view.is_none() {
+                if !projected {
                     let source = ref_slot(refs, hdr.refidx[i] as i32)?
                         .p
                         .frame_hdr
@@ -2666,11 +2709,12 @@ pub fn read_frame_size(
     Ok(())
 }
 
-pub fn get_ref_frames(
+fn get_ref_frames(
     hdr: &mut FrameHeader,
     seqhdr: &SequenceHeader,
     refs: &[RefState; crate::headers::NUM_REF_FRAMES],
     have_resolution: bool,
+    allowed: u16,
 ) -> i32 {
     struct Score {
         score: i32,
@@ -2698,7 +2742,9 @@ pub fn get_ref_frames(
         if have_fwd_refs {
             break;
         }
-        if let Some(refhdr) = refs[n].p.frame_hdr.as_ref()
+        if allowed & (1 << n) != 0
+            && let Some(refhdr) = refs[n].p.frame_hdr.as_ref()
+            && seqhdr.allows_reference(hdr, refhdr)
             && !refs[n].restricted
             && !refhdr.invalidated_alias(n)
         {
@@ -2714,6 +2760,9 @@ pub fn get_ref_frames(
     let mut last_refhdr_ptr: Option<*const FrameHeader> = None;
 
     for n in 0..crate::headers::NUM_REF_FRAMES {
+        if allowed & (1 << n) == 0 {
+            continue;
+        }
         let refhdr_arc = match refs[n].p.frame_hdr.as_ref() {
             Some(fh) => fh,
             None => continue,
@@ -3098,7 +3147,7 @@ pub fn parse_obus(
             } else if c.seq_hdr.as_ref().is_none_or(|old| **old != seq_hdr) {
                 crate::decode::output::flush(c);
                 c.first_in_tu = true;
-                c.open_limit = None;
+                c.open_key = None;
                 c.frame_hdr = None;
                 c.content_light = None;
                 c.mastering_display = None;
@@ -3146,6 +3195,16 @@ pub fn parse_obus(
             }
             let header_start = gb.pos();
             if first_tile {
+                let access = if let Some(view) = c.order_context.take() {
+                    Some(HeaderAccess::Projected(view))
+                } else if !obu_type.leading() && obu_type != ObuType::ClosedLoopKf {
+                    c.open_key.map(|window| HeaderAccess::Open {
+                        first: c.first_in_tu,
+                        window,
+                    })
+                } else {
+                    None
+                };
                 let hdr = parse_frame_hdr(
                     &seqhdr,
                     &c.refs,
@@ -3153,7 +3212,7 @@ pub fn parse_obus(
                     obu_type,
                     &mut gb,
                     (tlayer_id as u8, mlayer_id as u8, xlayer_id as u8),
-                    c.order_context.take(),
+                    access,
                 )?;
                 c.frame_hdr = Some(Arc::new(hdr));
                 c.tile.clear();
@@ -4080,9 +4139,44 @@ mod tests {
             (1, make_ref_hdr(3, FrameType::Inter, 320, 240, 50)),
             (2, make_ref_hdr(1, FrameType::Inter, 320, 240, 50)),
         ]);
-        let n = get_ref_frames(&mut hdr, &seqhdr, &refs, false);
+        let n = get_ref_frames(&mut hdr, &seqhdr, &refs, false, u16::MAX);
         assert!(n >= 1);
         assert!(n <= 7);
+    }
+
+    #[test]
+    fn open_key_ranking_distinguishes_imports_and_refreshes() {
+        let mut hdr = make_ref_hdr(4, FrameType::Inter, 320, 240, 50);
+        let mut seq = SequenceHeader::default();
+        seq.ref_frames = 4;
+        seq.order_hint_n_bits = 8;
+        let mut imported = make_ref_hdr(3, FrameType::Key, 320, 240, 50);
+        imported.ltr_id = 126;
+        let mut other = make_ref_hdr(5, FrameType::Key, 320, 240, 50);
+        other.ltr_id = 1;
+        let refs = make_refs_with(&[
+            (0, imported),
+            (1, other),
+            (2, make_ref_hdr(2, FrameType::Inter, 320, 240, 50)),
+        ]);
+        let window = crate::internal::OpenKey {
+            limit: 3,
+            long_term_ids: 1 << 126,
+            refreshed: 1 << 2,
+        };
+        assert_eq!(window.survivors(&refs), 0b101);
+        for known_size in [false, true] {
+            assert_eq!(
+                get_ref_frames(&mut hdr, &seq, &refs, known_size, window.refreshed),
+                1
+            );
+            assert_eq!(hdr.refidx[0], 2);
+            assert_eq!(
+                get_ref_frames(&mut hdr, &seq, &refs, known_size, window.survivors(&refs)),
+                2
+            );
+            assert!(matches!(hdr.refidx[..2], [0, 2] | [2, 0]));
+        }
     }
 
     #[test]
@@ -4109,7 +4203,7 @@ mod tests {
                 fh
             }),
         ]);
-        let n = get_ref_frames(&mut hdr, &seqhdr, &refs, false);
+        let n = get_ref_frames(&mut hdr, &seqhdr, &refs, false, u16::MAX);
         // ref 1 (tlayer=1) should be filtered out since dep mask only allows layer 0
         assert_eq!(n, 1);
         assert_eq!(hdr.refidx[0], 0);
@@ -4696,7 +4790,7 @@ mod tests {
             #[cfg(feature = "block-map")]
             block_request: None,
             first_in_tu: true,
-            open_limit: None,
+            open_key: None,
             order_context: None,
             n_tc: 1,
         }
