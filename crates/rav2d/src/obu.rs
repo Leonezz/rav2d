@@ -885,10 +885,13 @@ fn bru_display_order(
     }
     let mut showable = 0;
     let mut latest = 0;
-    for state in &refs[..usize::from(seq.ref_frames)] {
+    for (index, state) in refs[..usize::from(seq.ref_frames)].iter().enumerate() {
         let Some(other) = &state.p.frame_hdr else {
             continue;
         };
+        if other.invalidated_alias(index) {
+            continue;
+        }
         latest = latest.max(state.p.display_order_hint);
         if other.tlayer_id <= hdr.tlayer_id
             && other.mlayer_id <= hdr.mlayer_id
@@ -941,12 +944,13 @@ fn parse_bru(
         return Err(Rav2dError::InvalidData);
     }
     for (i, &other) in list.iter().enumerate() {
-        if i != usize::from(reference)
-            && ref_slot(refs, i32::from(other))?
-                .p
-                .frame_hdr
-                .as_ref()
-                .is_some_and(|other| Arc::ptr_eq(src, other))
+        let other_hdr = ref_slot(refs, i32::from(other))?
+            .p
+            .frame_hdr
+            .as_ref()
+            .ok_or(Rav2dError::InvalidData)?;
+        if other_hdr.invalidated_alias(other as usize)
+            || (i != usize::from(reference) && Arc::ptr_eq(src, other_hdr))
         {
             return Err(Rav2dError::InvalidData);
         }

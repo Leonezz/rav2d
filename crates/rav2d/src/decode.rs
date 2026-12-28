@@ -24,6 +24,8 @@ use crate::tables::{
 };
 use crate::warpmv::{find_affine_int, get_shear_params, set_affine_mv2d};
 
+pub(crate) mod bridge;
+
 pub fn init_wiener(frame_hdr: &FrameHeader, lf: &mut LoopFilterState) {
     let rtype = frame_hdr.restoration.p[0].restoration_type;
     if rtype == RestorationType::None as u8 {
@@ -4378,10 +4380,66 @@ pub fn submit_frame(
     display_order_hint: u32,
     user_qm: Option<std::sync::Arc<crate::quantizer::UserMatrices>>,
 ) -> Result<(), ()> {
+    let frame_hdr = c.frame_hdr.clone().ok_or(())?;
+    let shared = reconstruct_and_store(
+        c,
+        n_tc,
+        display_order_hint,
+        user_qm,
+        frame_hdr.clone(),
+        FrameInput::Coded,
+    )
+    .map_err(|_| ())?;
+
+    // Hand the reconstructed picture to the output path, but only if the
+    // bitstream asks to show it now (dav2d decode.c:5510). A frame coded for
+    // later display stays in the reference slots until `queue_output` or the
+    // end-of-stream flush reaches its turn.
+    //
+    // The output buffer must be independently owned; clone the shared pixels.
+    // The plane copy is parallelised across `c.n_tc` (the recon core stays on
+    // the single-thread path; only this disjoint-output display copy threads).
+    if frame_hdr.show_immediate != 0 || c.output_invisible_frames {
+        let display_threads = c.n_tc;
+        let copy = clone_picture_mt(&shared, display_threads, c.allocator.clone());
+        queue_output(c, copy);
+    }
+    Ok(())
+}
+
+enum FrameInput {
+    Coded,
+    Bridge,
+}
+
+// §§5.20.5.2, 7.22. One active reference with a zero vector fills
+// both lists of each 8x8 temporal block in a wholly inactive frame.
+fn save_inactive_mvs(fc: &mut crate::internal::FrameContext, reference: u8) {
+    if fc.seq_hdr.ref_frame_mvs {
+        let zero = crate::refmvs::TemporalBlock {
+            r#ref: RefPair {
+                r: [reference as i8; 2],
+            },
+            ..Default::default()
+        };
+        fc.rf.rp = vec![zero; fc.sb256h as usize * 32 * (fc.b4_stride as usize >> 1)];
+    }
+}
+
+// The output queue belongs to the bitstream driver. A caller with an
+// already-resolved bridge takes the shared reconstruction directly.
+fn reconstruct_and_store(
+    c: &mut crate::internal::DecoderContext,
+    n_tc: i32,
+    display_order_hint: u32,
+    user_qm: Option<std::sync::Arc<crate::quantizer::UserMatrices>>,
+    frame_hdr: std::sync::Arc<FrameHeader>,
+    input: FrameInput,
+) -> Result<std::sync::Arc<crate::picture::Picture>, crate::Rav2dError> {
+    use crate::Rav2dError;
     use crate::headers::PixelLayout;
 
-    let seq_hdr = c.seq_hdr.clone().ok_or(())?;
-    let frame_hdr = c.frame_hdr.clone().ok_or(())?;
+    let seq_hdr = c.seq_hdr.clone().ok_or(Rav2dError::InvalidData)?;
 
     let mut fc = crate::internal::FrameContext {
         user_qm,
@@ -4429,7 +4487,7 @@ pub fn submit_frame(
         Some(frame_hdr.clone()),
         allocator,
     )
-    .ok_or(())?;
+    .ok_or(Rav2dError::OutOfMemory)?;
 
     // Attach the frame's film-grain synthesis params to the picture so the output
     // path can apply grain to a display copy (dav2d_submit_frame, decode.c:5498).
@@ -4490,7 +4548,7 @@ pub fn submit_frame(
                         rp.pic.as_ref().map(|p| (p.p.w, p.p.h, p.p.bpc))
                     );
                 }
-                return Err(());
+                return Err(Rav2dError::InvalidData);
             }
             let p = rpic.unwrap();
             fc.refp[i].pic = Some(p.clone());
@@ -4682,28 +4740,24 @@ pub fn submit_frame(
     // 28 of 41 test vectors (see zettel two-pass-decode-is-off). Turn it back
     // on together with the scheduler, gated by mt_matches_single_thread.
     let n_passes = 1;
-    if let Some(bru) = frame_hdr.bru.as_ref().filter(|bru| bru.inactive) {
+    if matches!(input, FrameInput::Bridge) {
+        bridge::predict(&mut fc).map_err(|_| Rav2dError::InvalidData)?;
+        save_inactive_mvs(&mut fc, 0);
+    } else if let Some(bru) = frame_hdr.bru.as_ref().filter(|bru| bru.inactive) {
         // §7.2: retain the new header, context and grain selection. Neither the
         // old motion field nor the old filter state belongs to the new frame.
         let src = fc.refp[usize::from(bru.reference)]
             .pic
             .as_deref()
-            .ok_or(())?;
+            .ok_or(Rav2dError::InvalidData)?;
         if src.p.w != frame_hdr.width || src.p.h != frame_hdr.height {
-            return Err(());
+            return Err(Rav2dError::InvalidData);
         }
         copy_picture_planes_mt(src, &mut fc.cur_pic, n_tc as u32);
-        if seq_hdr.ref_frame_mvs {
-            let zero = crate::refmvs::TemporalBlock {
-                r#ref: RefPair {
-                    r: [bru.reference as i8; 2],
-                },
-                ..Default::default()
-            };
-            fc.rf.rp = vec![zero; fc.sb256h as usize * 32 * (fc.b4_stride as usize >> 1)];
-        }
+        save_inactive_mvs(&mut fc, bru.reference);
     } else {
-        decode_frame(&mut fc, n_tc, n_passes, in_cdf_ref.as_ref(), qcat)?;
+        decode_frame(&mut fc, n_tc, n_passes, in_cdf_ref.as_ref(), qcat)
+            .map_err(|_| Rav2dError::InvalidData)?;
     }
 
     // ---- Reference-list + CDF update per refresh_frame_flags (decode.c:5694) ----
@@ -4756,20 +4810,7 @@ pub fn submit_frame(
         }
     }
 
-    // Hand the reconstructed picture to the output path, but only if the
-    // bitstream asks to show it now (dav2d decode.c:5510). A frame coded for
-    // later display stays in the reference slots until `queue_output` or the
-    // end-of-stream flush reaches its turn.
-    //
-    // The output buffer must be independently owned; clone the shared pixels.
-    // The plane copy is parallelised across `c.n_tc` (the recon core stays on
-    // the single-thread path; only this disjoint-output display copy threads).
-    if frame_hdr.show_immediate != 0 || c.output_invisible_frames {
-        let display_threads = c.n_tc;
-        let copy = clone_picture_mt(&shared, display_threads, c.allocator.clone());
-        queue_output(c, copy);
-    }
-    Ok(())
+    Ok(shared)
 }
 
 // ---------------------------------------------------------------------------
@@ -10216,7 +10257,8 @@ fn inter_mc_plane_scaled<BD: crate::pixel::BitDepth>(
     let win_h = (bottom - top + 7) as usize;
     let need_emu = left < 3 || top < 3 || right + 4 > rw || bottom + 4 > rh;
 
-    let emu_stride = 320usize;
+    // An inactive superblock can be wider than an ordinary inter block.
+    let emu_stride = 320usize.max(win_w);
     let mut emu_buf;
     let (src, src_off, src_stride) = if need_emu {
         emu_buf = vec![BD::Pixel::default(); emu_stride * win_h.max(1)];

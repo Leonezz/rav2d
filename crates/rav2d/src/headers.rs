@@ -816,6 +816,13 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    /// §7.23 keeps only the first refreshed slot of a key or switch
+    /// frame valid, even if the allocator still shares its other aliases.
+    pub(crate) fn invalidated_alias(&self, slot: usize) -> bool {
+        matches!(self.frame_type, FrameType::Key | FrameType::Switch)
+            && (self.refresh_frame_flags.trailing_zeros() as usize) < slot
+    }
+
     pub(crate) fn bru_inactive(&self) -> bool {
         self.bru.as_ref().is_some_and(|bru| bru.inactive)
     }

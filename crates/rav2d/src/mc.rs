@@ -1343,6 +1343,30 @@ pub fn put_8tap_scaled<BD: BitDepth>(
     dy: i32,
     filter_type: i32,
 ) {
+    // Keep the existing 64-column ring for large inactive blocks. Carry
+    // the Q10 phase across strips: rounding a new block origin here would
+    // change the prediction. Wide blocks always use the full 8-tap filter.
+    if w > 64 {
+        for x in (0..w).step_by(64) {
+            let pos = mx + x as i32 * dx;
+            put_8tap_scaled(
+                bd,
+                &mut dst[x..],
+                dst_stride,
+                src,
+                src_off + (pos >> 10) as usize,
+                src_stride,
+                (w - x).min(64),
+                h,
+                pos & 1023,
+                my,
+                dx,
+                dy,
+                filter_type,
+            );
+        }
+        return;
+    }
     let (phase_shift, bits) = scaled_filter_precision(filter_type);
     let intermediate_bits: i32 = intermediate_bits(bd);
     let intermediate_rnd: i32 = 1 << (intermediate_bits - 1);

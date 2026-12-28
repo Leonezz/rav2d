@@ -1,0 +1,218 @@
+//! AV2 v1.0.0 §§5.18.2, 5.18.4.2, 5.20.5.2, 7.23. A bridge has
+//! its own inter coding state and inherits the source's order hint.
+
+use std::sync::Arc;
+
+use super::{FrameInput, ScaledDst, inter_mc_plane_scaled, reconstruct_and_store};
+use crate::{
+    FrameHeader, Picture, PixelLayout, Rav2dError,
+    headers::{FhQuant, FilterMode, FrameType, PRIMARY_REF_NONE, REFS_PER_FRAME},
+    internal::{DecoderContext, FrameContext},
+    pixel::{BitDepth, BitDepth8, BitDepth16},
+    tables::DEFAULT_WM_PARAMS,
+};
+
+pub(crate) fn reconstruct(
+    ctx: &mut DecoderContext,
+    source: u8,
+    producer: &Arc<FrameHeader>,
+    (width, height): (u32, u32),
+    refresh: u16,
+    tlayer_id: u8,
+) -> Result<Arc<Picture>, Rav2dError> {
+    let seq = ctx.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
+    if source >= seq.ref_frames
+        || refresh == 0
+        || (u32::from(refresh) >> seq.ref_frames) != 0
+        || tlayer_id > seq.max_tlayer_id
+        || seq.max_mlayer_id != 0
+        || !matches!(seq.layout, PixelLayout::I400 | PixelLayout::I420)
+        || seq.hbd > 1
+    {
+        return Err(Rav2dError::InvalidParam);
+    }
+    let slot = &ctx.refs[usize::from(source)].p;
+    let pic = slot.pic.as_ref().ok_or(Rav2dError::InvalidData)?;
+    if slot
+        .frame_hdr
+        .as_ref()
+        .is_none_or(|h| !Arc::ptr_eq(h, producer))
+        || pic
+            .frame_hdr
+            .as_ref()
+            .is_none_or(|h| !Arc::ptr_eq(h, producer))
+        || pic.seq_hdr.as_deref() != Some(seq.as_ref())
+        || producer.refresh_frame_flags & (1 << source) == 0
+        || producer.invalidated_alias(usize::from(source))
+    {
+        return Err(Rav2dError::InvalidData);
+    }
+    let valid = |size: u32, reference: i32| {
+        reference > 0 && (reference as u32).div_ceil(2) <= size && size <= reference as u32
+    };
+    if !valid(width, pic.p.w) || !valid(height, pic.p.h) {
+        return Err(Rav2dError::InvalidParam);
+    }
+    if ctx.frame_size_limit != 0
+        && u64::from(width) * u64::from(height) > u64::from(ctx.frame_size_limit)
+    {
+        return Err(Rav2dError::FrameTooLarge);
+    }
+
+    // Bridge implies PRIMARY_REF_NONE even for an inter source. Initial CDFs
+    // use the source's base quantizer. Filters, segmentation and grain reset.
+    let mut hdr = FrameHeader {
+        frame_type: FrameType::Inter,
+        frame_offset: producer.frame_offset,
+        xlayer_id: producer.xlayer_id,
+        tlayer_id,
+        ltr_id: -1,
+        width: width as i32,
+        height: height as i32,
+        frame_size_override: 1,
+        sb128: seq.sb128,
+        n_ref_frames: 1,
+        refidx: [source as i8; REFS_PER_FRAME],
+        refresh_frame_flags: refresh,
+        primary_ref_frame: PRIMARY_REF_NONE,
+        secondary_ref_frame: PRIMARY_REF_NONE,
+        disable_cdf_update: 1,
+        no_cross_frame_context: 1,
+        subpel_filter_mode: FilterMode::Sharp8Tap,
+        quant: FhQuant {
+            yac: producer.quant.yac,
+            uac_delta: producer.quant.uac_delta,
+            vac_delta: producer.quant.vac_delta,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    hdr.gmv.m.fill(DEFAULT_WM_PARAMS);
+    let display_order_hint = slot.display_order_hint;
+    reconstruct_and_store(
+        ctx,
+        1,
+        display_order_hint,
+        None,
+        Arc::new(hdr),
+        FrameInput::Bridge,
+    )
+}
+
+pub(super) fn predict(fc: &mut FrameContext) -> Result<(), ()> {
+    match fc.cur_pic.p.bpc {
+        8 => predict_planes(fc, BitDepth8),
+        10 => predict_planes(fc, BitDepth16::new(10)),
+        _ => Err(()),
+    }
+}
+
+// §§5.20.3.2, 9.2. Inactive blocks stop after the implied boundary
+// partition and the single-allowed-partition case. Coordinates are in MI.
+fn blocks(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    cols: i32,
+    rows: i32,
+    leaf: &mut impl FnMut(i32, i32, i32, i32),
+) {
+    if x >= cols || y >= rows {
+        return;
+    }
+    let has_cols = x + w / 2 < cols;
+    let has_rows = y + h / 2 < rows;
+    if !has_cols || !has_rows {
+        let horizontal = if w == h {
+            !has_rows
+        } else {
+            h > w && (!has_rows || h >= 32 || (w >= 4 && x + w / 4 >= cols))
+        };
+        let vertical = if w == h {
+            has_rows
+        } else {
+            w > h && (!has_cols || w >= 32 || (h >= 4 && y + h / 4 >= rows))
+        };
+        if horizontal || vertical {
+            let dw = if vertical { w / 2 } else { w };
+            let dh = if horizontal { h / 2 } else { h };
+            blocks(x, y, dw, dh, cols, rows, leaf);
+            blocks(x + w - dw, y + h - dh, dw, dh, cols, rows, leaf);
+            return;
+        }
+    }
+    leaf(x, y, w, h);
+}
+
+fn predict_planes<BD: BitDepth>(fc: &mut FrameContext, bd: BD) -> Result<(), ()> {
+    let src = fc.refp[0].pic.as_deref().ok_or(())?;
+    let dst = &mut fc.cur_pic;
+    let mut svc = fc.svc[0];
+    // An unscaled zero vector is exactly the integer phase of the same
+    // filter. This also copies the reconstructed samples outside the crop.
+    for axis in &mut svc {
+        if axis.scale == 0 {
+            axis.scale = 1 << 14;
+            axis.step = 1 << 10;
+        }
+    }
+    let sb = fc.sb_step;
+    let mut scratch = vec![BD::Pixel::default(); (sb * sb * 16) as usize];
+    let planes = if dst.p.layout == PixelLayout::I400 {
+        1
+    } else {
+        3
+    };
+    for pl in 0..planes {
+        let mul = if pl == 0 { 4 } else { 2 };
+        let stride = dst.stride_px(pl);
+        if dst.plane_stride_bytes(pl) <= 0
+            || src.plane_stride_bytes(pl) <= 0
+            || stride < (fc.bw * mul) as usize
+        {
+            return Err(());
+        }
+        let ptr = dst.plane_ptr(pl).ok_or(())?;
+        // SAFETY: as in decode_frame, the decoder allocator pads through
+        // the last 8x8 region. The newly allocated plane is exclusively
+        // owned by fc.cur_pic and BD matches its sample width.
+        let samples = unsafe {
+            std::slice::from_raw_parts_mut(
+                ptr.as_ptr().cast::<BD::Pixel>(),
+                stride * (fc.bh * mul) as usize,
+            )
+        };
+        for y in (0..fc.bh).step_by(sb as usize) {
+            for x in (0..fc.bw).step_by(sb as usize) {
+                blocks(x, y, sb, sb, fc.bw, fc.bh, &mut |bx, by, bw, bh| {
+                    let pitch = (bw * mul) as usize;
+                    inter_mc_plane_scaled(
+                        bd,
+                        ScaledDst::Put(&mut scratch, pitch),
+                        src,
+                        pl,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        0,
+                        0,
+                        FilterMode::Sharp8Tap as u8,
+                        fc.ss_hor,
+                        fc.ss_ver,
+                        svc,
+                    );
+                    let count = (bw.min(fc.bw - bx) * mul) as usize;
+                    for row in 0..(bh.min(fc.bh - by) * mul) as usize {
+                        let offset =
+                            (by as usize * mul as usize + row) * stride + (bx * mul) as usize;
+                        samples[offset..offset + count]
+                            .copy_from_slice(&scratch[row * pitch..row * pitch + count]);
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}

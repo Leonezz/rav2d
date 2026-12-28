@@ -310,6 +310,38 @@ impl Decoder {
         self.ctx.allocator = allocator;
     }
 
+    /// Reconstruct an already parsed AV2 bridge (§§5.18.4.2, 7.23).
+    /// The target size is the resolved coded size, before cropping.
+    /// Supply the original producer's header to guard against stale slots.
+    /// Refresh is atomic and has no presentation or input queue side effects.
+    pub fn reconstruct_bridge(
+        &mut self,
+        source: u8,
+        producer: &Arc<crate::FrameHeader>,
+        size: (u32, u32),
+        refresh: u16,
+        tlayer_id: u8,
+    ) -> Result<Arc<Picture>, Rav2dError> {
+        if self.drain
+            || self.input.has_data()
+            || self.output_picture_ready()
+            || self.ctx.frame_hdr.is_some()
+            || !self.ctx.frame_out.is_empty()
+            || !self.ctx.tile.is_empty()
+            || !self.ctx.run_decode
+        {
+            return Err(Rav2dError::InvalidParam);
+        }
+        crate::decode::bridge::reconstruct(
+            &mut self.ctx,
+            source,
+            producer,
+            size,
+            refresh,
+            tlayer_id,
+        )
+    }
+
     pub fn send_data(&mut self, data: Option<Data>) -> Result<(), Rav2dError> {
         match data {
             None => {
@@ -451,13 +483,11 @@ impl Decoder {
         self.dpb_out = 0;
         self.drain = false;
 
-        for r in &mut self.ctx.refs {
-            r.segmap = None;
-            r.refmvs = None;
-            r.ccsomap = None;
-            r.p.frame_hdr = None;
-            r.refpoc = [0; 7];
-        }
+        // Release the picture and CDF with the rest of the slot. A bridge
+        // can be the last owner of a large allocation in multiple slots.
+        self.ctx.refs = Default::default();
+        self.ctx.frame_out.clear();
+        self.ctx.dpb_poc = 0;
 
         self.ctx.discard_tile_groups();
         self.ctx.seq_hdr = None;
@@ -657,6 +687,183 @@ mod tests {
         let s = Settings::default();
         let d = Decoder::open(&s).unwrap();
         drop(d);
+    }
+
+    #[test]
+    fn bridge_between_updates_preserves_expanded_display_order() {
+        let data = include_bytes!("../tests/data/bru-order-16.obu");
+        // The key and two updates reach 65,612, past the 16-bit wrap.
+        // The final AVM-verified update explicitly reads and refreshes
+        // slot 1. Only a bridge from slot 0 makes that slot valid.
+        for target in [None, Some(0), Some(1)] {
+            let mut decoder = Decoder::open(&Settings {
+                n_threads: 1,
+                output_invisible_frames: true,
+                ..Default::default()
+            })
+            .unwrap();
+            decoder
+                .send_data(Some(Data::wrap(data[..66].to_vec())))
+                .unwrap();
+            decoder.get_picture().unwrap();
+            decoder.get_picture().unwrap();
+            let producer = decoder.get_picture().unwrap();
+            assert!(matches!(decoder.get_picture(), Err(Rav2dError::Again)));
+            assert_eq!(decoder.ctx.refs[0].p.display_order_hint, 65_612);
+            let header = producer.frame_hdr.as_ref().unwrap();
+            if let Some(target) = target {
+                let bridge = decoder
+                    .reconstruct_bridge(0, header, (128, 96), 1 << target, 0)
+                    .unwrap();
+                assert_eq!(decoder.ctx.refs[target].p.display_order_hint, 65_612);
+                assert_eq!(
+                    bridge.frame_hdr.as_ref().unwrap().frame_offset,
+                    header.frame_offset
+                );
+            }
+            let mut next = data[66..75].to_vec();
+            if target != Some(0) {
+                next[7..].copy_from_slice(&[0x99, 0x3c]);
+            }
+            decoder.send_data(Some(Data::wrap(next))).unwrap();
+            if target != Some(1) {
+                // Overwriting slot 0 removes the sole showable wrap
+                // anchor. The unexpanded update now precedes the bridge.
+                assert!(matches!(
+                    decoder.get_picture(),
+                    Err(Rav2dError::InvalidData)
+                ));
+                assert_eq!(decoder.ctx.refs[0].p.display_order_hint, 65_612);
+                continue;
+            }
+            let next = decoder.get_picture().unwrap();
+            assert_eq!(decoder.ctx.refs[1].p.display_order_hint, 65_700);
+            for plane in 0..3 {
+                assert!(
+                    next.plane_rows_bytes(plane)
+                        .eq(producer.plane_rows_bytes(plane))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bridge_refresh_is_atomic_and_shares_its_reconstruction() {
+        use crate::cdf::{CdfContext, cdf_thread_init_static_qcat};
+        use crate::headers::{FrameType, PRIMARY_REF_NONE};
+        let mut decoder = Decoder::open(&Settings {
+            n_threads: 1,
+            output_invisible_frames: true,
+            ..Default::default()
+        })
+        .unwrap();
+        // Only the first temporal unit from the bundled 128x128 sequence.
+        let key = &include_bytes!("../tests/data/cov-420-128x128.obu")[..1086];
+        decoder.send_data(Some(Data::wrap(key.to_vec()))).unwrap();
+        let decoded = decoder.get_picture().unwrap();
+        let original = decoded.frame_hdr.as_ref().unwrap();
+        let refresh = 0b110;
+        let stale = Arc::new((**original).clone());
+        for (source, header, size, mask) in [
+            (0, &stale, (80, 77), refresh),
+            (1, original, (80, 77), refresh),
+            (0, original, (63, 77), refresh),
+            (0, original, (80, 0), refresh),
+            (0, original, (129, 77), refresh),
+            (0, original, (80, 77), 0),
+            (u8::MAX, original, (80, 77), refresh),
+        ] {
+            assert!(
+                decoder
+                    .reconstruct_bridge(source, header, size, mask, 0)
+                    .is_err()
+            );
+            for slot in &decoder.ctx.refs[..3] {
+                assert!(Arc::ptr_eq(slot.p.frame_hdr.as_ref().unwrap(), original));
+            }
+        }
+        // A rejected allocation after validation must leave the original
+        // picture in every slot, and permit a retry with the same identity.
+        let allocator = decoder.allocator.clone();
+        let pool = Arc::new(MemPool::new());
+        pool.end();
+        decoder.set_picture_allocator(Arc::new(DefaultPicAllocator::with_pool(pool)));
+        assert!(matches!(
+            decoder.reconstruct_bridge(0, original, (80, 77), refresh, 0),
+            Err(Rav2dError::OutOfMemory)
+        ));
+        for slot in &decoder.ctx.refs[..3] {
+            assert!(Arc::ptr_eq(slot.p.frame_hdr.as_ref().unwrap(), original));
+            assert!(Arc::ptr_eq(
+                slot.p.pic.as_ref().unwrap(),
+                decoder.ctx.refs[0].p.pic.as_ref().unwrap()
+            ));
+        }
+        decoder.set_picture_allocator(allocator);
+        let bridge = decoder
+            .reconstruct_bridge(0, original, (80, 77), refresh, 0)
+            .unwrap();
+        assert!(matches!(decoder.get_picture(), Err(Rav2dError::Again)));
+        assert!(Arc::ptr_eq(
+            decoder.ctx.refs[0].p.frame_hdr.as_ref().unwrap(),
+            original
+        ));
+        let hdr = bridge.frame_hdr.as_ref().unwrap();
+        assert_eq!(hdr.frame_type, FrameType::Inter);
+        assert_eq!(hdr.primary_ref_frame, PRIMARY_REF_NONE);
+        assert_eq!(hdr.frame_offset, original.frame_offset);
+        assert_eq!(hdr.quant.yac, original.quant.yac);
+        assert_eq!(hdr.quant.uac_delta, original.quant.uac_delta);
+        assert_eq!(hdr.quant.vac_delta, original.quant.vac_delta);
+        let seq = bridge.seq_hdr.as_ref().unwrap();
+        let defaults = CdfContext::init_from_defaults(
+            cdf_thread_init_static_qcat(u32::from(hdr.quant.yac)) as usize,
+            seq.reduced_tx_part_set,
+        );
+        for slot in &decoder.ctx.refs[1..=2] {
+            assert!(Arc::ptr_eq(slot.p.pic.as_ref().unwrap(), &bridge));
+            assert!(Arc::ptr_eq(slot.p.frame_hdr.as_ref().unwrap(), hdr));
+            assert_eq!(slot.refpoc[0], original.frame_offset);
+            assert!(slot.segmap.is_none() && slot.ccsomap.is_none());
+            assert_eq!(slot.cdf.as_ref().unwrap().m.data, defaults.m.data);
+            assert_eq!(slot.cdf.as_ref().unwrap().coef.data, defaults.coef.data);
+            assert_eq!(slot.refmvs.is_some(), seq.ref_frame_mvs);
+            if let Some(grid) = &slot.refmvs {
+                // SAFETY: bridge prediction initializes the r variant.
+                assert!(grid.iter().all(|b| unsafe { b.r#ref.r } == [0; 2]));
+            }
+        }
+        // Replacing one alias must not invalidate the other. A header with
+        // a coincident order hint is insufficient to select a stale slot.
+        let replacement = decoder.reconstruct_bridge(1, hdr, (80, 77), 2, 0).unwrap();
+        for plane in 0..3 {
+            assert!(
+                bridge
+                    .plane_rows_bytes(plane)
+                    .eq(replacement.plane_rows_bytes(plane))
+            );
+        }
+        assert!(
+            decoder
+                .reconstruct_bridge(1, hdr, (80, 77), refresh, 0)
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(
+            decoder.ctx.refs[1].p.pic.as_ref().unwrap(),
+            &replacement
+        ));
+        assert!(Arc::ptr_eq(
+            decoder.ctx.refs[2].p.pic.as_ref().unwrap(),
+            &bridge
+        ));
+        decoder.flush();
+        assert_eq!(Arc::strong_count(&bridge), 1);
+        assert_eq!(Arc::strong_count(&replacement), 1);
+        assert!(
+            decoder
+                .reconstruct_bridge(2, hdr, (80, 77), refresh, 0)
+                .is_err()
+        );
     }
 
     #[test]
