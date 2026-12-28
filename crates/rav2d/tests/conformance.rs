@@ -3270,6 +3270,48 @@ fn bit_exact_large_chroma_blocks() {
     }
 }
 
+// AVM 1.0.0 --sb-size=256 --cpu-used=9 --end-usage=q --qp=138
+// --lag-in-frames=0 --enable-tip=0. The key frame uses 128px SBs and
+// the inter frame uses 256px SBs. At plane coordinates (x,y) in plane p
+// and frame t, encode 24 + ((p+1)*(2*x+y) + 7*t + 53*p) % 198, except
+// for Cr in the I444 clip where the value is 128. For 10-bit multiply by
+// four and add (x+y+p+t)%4. Hash both avmdec frames.
+#[test]
+fn bit_exact_sb256_inter() {
+    for (name, size, md5) in [
+        // A reference MV bank unit spans 32 pixels for a 256px SB.
+        (
+            "sb256-bank-420-10bit.obu",
+            (272, 16, 10, 1),
+            "66409f61f58b1f1796028b1c7043b6e7",
+        ),
+        (
+            "sb256-bank-422.obu",
+            (264, 16, 8, 2),
+            "25e3dbccaf7751df82f3673e2ac71809",
+        ),
+        // Restoration reads the saved stripe boundary at row 184.
+        (
+            "sb256-restoration-444-10bit.obu",
+            (72, 200, 10, 3),
+            "c36849cd55f8a963987b4c3585cc9492",
+        ),
+    ] {
+        for threads in [1, 4] {
+            let frames = rav2d_decode_threads(&data(name), threads, false);
+            assert_eq!(frames.len(), 2, "{name} with {threads} threads");
+            let mut output = Md5::new();
+            for frame in &frames {
+                assert_eq!((frame.w, frame.h, frame.bpc, frame.layout), size, "{name}");
+                for plane in &frame.planes {
+                    output.update(plane);
+                }
+            }
+            assert_eq!(output.finish(), md5, "{name} with {threads} threads");
+        }
+    }
+}
+
 #[test]
 fn bit_exact_high_chroma_bridge_planes() {
     use rav2d::{Data, Decoder, Settings};

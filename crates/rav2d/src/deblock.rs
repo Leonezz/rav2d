@@ -694,23 +694,22 @@ pub fn backup_db<P: Pixel>(
     src: &[P],
     stride: usize,
     ss_ver: i32,
-    sb128: bool,
+    sb_shift: u8,
     mut row: i32,
     row_h: i32,
     w: usize,
     lr_backup: bool,
     n_tc: i32,
 ) {
-    let cdef_backup = (!lr_backup) as i32;
-    let sb128_i = sb128 as i32;
-
-    let mut stripe_h = ((64 << (cdef_backup & sb128_i)) - 8 * (row == 0) as i32) >> ss_ver;
+    // Restoration saves each 64-pixel stripe. CDEF only needs the SB edge.
+    let height = if lr_backup { 64 } else { 64 << sb_shift };
+    let mut stripe_h = (height - 8 * (row == 0) as i32) >> ss_ver;
     let mut src_off = (stripe_h - 2) as usize * stride;
     let mut dst_off = 0usize;
 
     if n_tc == 1 {
         if row > 0 {
-            let top = 4usize << sb128_i;
+            let top = 4usize << sb_shift;
             for i in 0..4usize {
                 let from = dst_off + (top + i) * stride;
                 let to = dst_off + i * stride;
@@ -737,7 +736,7 @@ pub struct DeblockApplyParams {
     pub uv_stride: isize,
     pub bw: usize,
     pub bh: usize,
-    pub sb128: bool,
+    pub sb_shift: u8,
     pub ss_hor: bool,
     pub ss_ver: bool,
     pub level_y: [i32; 2],
@@ -843,7 +842,7 @@ pub fn deblock_sbrow_cols_8bpc(
         return;
     }
 
-    let sb_size = if params.sb128 { 128 } else { 64 };
+    let sb_size = 64 << params.sb_shift;
     let y64_start = (sby as usize * sb_size) / 64;
     let y64_end = ((sby as usize + 1) * sb_size).min(params.bh * 4) / 64;
 
@@ -1369,7 +1368,7 @@ pub fn deblock_sbrow_rows_8bpc(
         return;
     }
 
-    let sb_size = if params.sb128 { 128 } else { 64 };
+    let sb_size = 64 << params.sb_shift;
     let y64_start = (sby as usize * sb_size) / 64;
     let y64_end = ((sby as usize + 1) * sb_size).min(params.bh * 4) / 64;
 
@@ -2295,7 +2294,7 @@ pub fn copy_db<P: Pixel>(
     bw: usize,
     bh: usize,
     sby: i32,
-    sb128: bool,
+    sb_shift: u8,
     ss_hor: bool,
     ss_ver: bool,
     lr_backup: bool,
@@ -2307,8 +2306,8 @@ pub fn copy_db<P: Pixel>(
     let h = (bh * 4) as i32;
     let w = bw * 4;
     let offset = 8 * (sby != 0) as i32;
-    let y_stripe = (sby << (6 + sb128 as i32)) - offset;
-    let row_h = imin((sby + 1) << (6 + sb128 as i32), h - 1);
+    let y_stripe = (sby << (6 + i32::from(sb_shift))) - offset;
+    let row_h = imin((sby + 1) << (6 + i32::from(sb_shift)), h - 1);
     if y_stripe < row_h {
         let ys_off = (y_stripe as isize * strides[0]) as usize;
         backup_db(
@@ -2316,7 +2315,7 @@ pub fn copy_db<P: Pixel>(
             &src[0][ys_off..],
             strides[0].unsigned_abs(),
             0,
-            sb128,
+            sb_shift,
             y_stripe,
             row_h,
             w,
@@ -2330,8 +2329,8 @@ pub fn copy_db<P: Pixel>(
         let ch = (bh * 4 >> ss_ver as i32) as i32;
         let ss_ver_i = ss_ver as i32;
         let offset_uv = offset >> ss_ver_i;
-        let cy_stripe = (sby << ((6 - ss_ver_i) + sb128 as i32)) - offset_uv;
-        let crow_h = imin((sby + 1) << ((6 - ss_ver_i) + sb128 as i32), ch - 1);
+        let cy_stripe = (sby << ((6 - ss_ver_i) + i32::from(sb_shift))) - offset_uv;
+        let crow_h = imin((sby + 1) << ((6 - ss_ver_i) + i32::from(sb_shift)), ch - 1);
         if cy_stripe < crow_h {
             let cys_off = (cy_stripe as isize * strides[1]) as usize;
             backup_db(
@@ -2339,7 +2338,7 @@ pub fn copy_db<P: Pixel>(
                 &src[1][cys_off..],
                 strides[1].unsigned_abs(),
                 ss_ver_i,
-                sb128,
+                sb_shift,
                 cy_stripe,
                 crow_h,
                 cw,
@@ -2351,7 +2350,7 @@ pub fn copy_db<P: Pixel>(
                 &src[2][cys_off..],
                 strides[1].unsigned_abs(),
                 ss_ver_i,
-                sb128,
+                sb_shift,
                 cy_stripe,
                 crow_h,
                 cw,
@@ -2970,8 +2969,8 @@ mod tests {
             }
         }
         let mut dst = vec![0u8; stride * 64];
-        // row=0, sb128=false, lr_backup=false -> stripe_h=(64-8)>>0=56, src_off=54*stride
-        backup_db(&mut dst, &src, stride, 0, false, 0, 56, w, false, 1);
+        // row=0, sb_shift=0, lr_backup=false -> stripe_h=(64-8)>>0=56, src_off=54*stride
+        backup_db(&mut dst, &src, stride, 0, 0, 0, 56, w, false, 1);
         // n_tc=1, row=0 -> no top copy, dst starts at 4*stride
         for x in 0..w {
             assert_eq!(dst[4 * stride + x], 10);
@@ -2998,7 +2997,7 @@ mod tests {
                 dst[(4 + i) * stride + x] = (50 + i) as u8;
             }
         }
-        backup_db(&mut dst, &src, stride, 0, false, 56, 120, w, false, 1);
+        backup_db(&mut dst, &src, stride, 0, 0, 56, 120, w, false, 1);
         // n_tc=1, row>0: copy dst rows [4..8] -> [0..4]
         for x in 0..w {
             assert_eq!(dst[0 * stride + x], 50);
@@ -3023,7 +3022,7 @@ mod tests {
         }
         let mut dst = vec![0u8; stride * 64];
         // n_tc=2: no single-thread top copy, dst_off starts at 0
-        backup_db(&mut dst, &src, stride, 0, false, 0, 56, w, false, 2);
+        backup_db(&mut dst, &src, stride, 0, 0, 0, 56, w, false, 2);
         for x in 0..w {
             assert_eq!(dst[0 * stride + x], 30);
             assert_eq!(dst[3 * stride + x], 33);
@@ -3042,7 +3041,7 @@ mod tests {
             }
         }
         let mut dst = vec![0u8; stride * 32];
-        backup_db(&mut dst, &src, stride, 1, false, 0, 28, w, false, 2);
+        backup_db(&mut dst, &src, stride, 1, 0, 0, 28, w, false, 2);
         for x in 0..w {
             assert_eq!(dst[0 * stride + x], 40);
             assert_eq!(dst[3 * stride + x], 43);
@@ -3054,17 +3053,50 @@ mod tests {
         let stride = 64;
         let w = 8;
         let mut src = vec![0u8; stride * 256];
-        // sb128=true, cdef_backup=true: stripe_h=(64<<1 - 8)>>0=120, src_off=118*stride
+        // sb_shift=1, lr_backup=false: stripe_h=(64<<1 - 8)>>0=120, src_off=118*stride
         for i in 0..4 {
             for x in 0..w {
                 src[(118 + i) * stride + x] = (60 + i) as u8;
             }
         }
         let mut dst = vec![0u8; stride * 128];
-        backup_db(&mut dst, &src, stride, 0, true, 0, 120, w, false, 2);
+        backup_db(&mut dst, &src, stride, 0, 1, 0, 120, w, false, 2);
         for x in 0..w {
             assert_eq!(dst[0 * stride + x], 60);
             assert_eq!(dst[3 * stride + x], 63);
+        }
+    }
+
+    #[test]
+    fn test_backup_db_sb256_restoration_stripes() {
+        // Two I420 superblock rows. Each row saves four stripe boundaries,
+        // with one extra slot for the last boundary of the preceding row.
+        let y: Vec<u16> = (0..512).flat_map(|row| [row; 8]).collect();
+        let uv: Vec<u16> = (0..256).flat_map(|row| [row; 4]).collect();
+        let mut db = [vec![0; 20 * 8], vec![0; 20 * 4], vec![0; 20 * 4]];
+        for sby in 0..2 {
+            copy_db(
+                &mut db,
+                &[&y, &uv, &uv],
+                &[8, 4],
+                2,
+                128,
+                sby,
+                2,
+                true,
+                true,
+                true,
+            );
+            for slot in usize::from(sby == 0)..=4 {
+                let boundary = 256 * sby as usize + 64 * slot - 8;
+                for i in 0..4 {
+                    let row = 4 * slot + i;
+                    assert_eq!(db[0][row * 8], (boundary - 2 + i) as u16);
+                    for plane in &db[1..] {
+                        assert_eq!(plane[row * 4], (boundary / 2 - 2 + i) as u16);
+                    }
+                }
+            }
         }
     }
 
@@ -3073,7 +3105,7 @@ mod tests {
         let stride = 64;
         let w = 8;
         let mut src = vec![0u8; stride * 128];
-        // lr_backup=true -> cdef_backup=0, sb128 irrelevant
+        // lr_backup=true always uses 64-pixel stripes
         // stripe_h=(64<<0 - 8)>>0=56, src_off=54*stride
         for i in 0..4 {
             for x in 0..w {
@@ -3081,7 +3113,7 @@ mod tests {
             }
         }
         let mut dst = vec![0u8; stride * 64];
-        backup_db(&mut dst, &src, stride, 0, true, 0, 56, w, true, 2);
+        backup_db(&mut dst, &src, stride, 0, 1, 0, 56, w, true, 2);
         for x in 0..w {
             assert_eq!(dst[0 * stride + x], 70);
             assert_eq!(dst[3 * stride + x], 73);
@@ -3095,7 +3127,7 @@ mod tests {
         let src = vec![0u8; stride * 128];
         let mut dst = vec![0u8; stride * 64];
         // row_h < row + stripe_h: no stripes copied
-        backup_db(&mut dst, &src, stride, 0, false, 0, 10, w, false, 2);
+        backup_db(&mut dst, &src, stride, 0, 0, 0, 10, w, false, 2);
         assert!(dst.iter().all(|&x| x == 0));
     }
 }

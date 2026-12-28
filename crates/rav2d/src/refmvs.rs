@@ -1043,39 +1043,26 @@ pub fn fill_gap_traj(
     }
 }
 
-pub fn bank_update(
-    bank: &mut MvBank,
-    bs: crate::levels::BlockSize,
-    by4: i32,
-    bx4: i32,
-    sbsz: i32,
-    sb128: bool,
-) {
-    let bsh = 1 + sb128 as i32;
-    let bsz = 1 << bsh;
-    let b_dim = &crate::tables::BLOCK_DIMENSIONS[bs as usize];
-    if (by4 | bx4) & (sbsz - 1) == 0 {
-        let w = imax(1, (b_dim[0] as i32) >> bsh) * imax(1, (b_dim[1] as i32) >> bsh);
-        bank.hits[1] = 0;
-        bank.avail = imax(w, 4) as u8;
-    } else if (by4 | bx4) & (bsz - 1) == 0 {
-        let w = imax(1, (b_dim[0] as i32) >> bsh) * imax(1, (b_dim[1] as i32) >> bsh);
-        bank.hits[1] = 0;
-        bank.avail = (bank.avail as i32 + w) as u8;
+pub fn bank_update(bank: &mut MvBank, bs: BlockSize, by4: i32, bx4: i32, sbsz: i32) {
+    // AV2 update_ref_mv_count divides each superblock into 8 x 8 units.
+    let unit_size = sbsz >> 3;
+    if (by4 | bx4) & (unit_size - 1) != 0 {
+        return;
     }
+    let unit_shift = unit_size.trailing_zeros();
+    let dim = &crate::tables::BLOCK_DIMENSIONS[bs as usize];
+    let count = imax(1, (dim[0] as i32) >> unit_shift) * imax(1, (dim[1] as i32) >> unit_shift);
+    bank.hits[1] = 0;
+    bank.avail = if (by4 | bx4) & (sbsz - 1) == 0 {
+        imax(count, 4) as u8
+    } else {
+        (bank.avail as i32 + count) as u8
+    };
 }
 
-pub fn bank_add(
-    bank: &mut MvBank,
-    bs: BlockSize,
-    by4: i32,
-    bx4: i32,
-    sbsz: i32,
-    sb128: bool,
-    b: &Av2Block,
-) {
+pub fn bank_add(bank: &mut MvBank, bs: BlockSize, by4: i32, bx4: i32, sbsz: i32, b: &Av2Block) {
     debug_assert!(b.is_intra == 0 || b.intrabc != 0);
-    bank_update(bank, bs, by4, bx4, sbsz, sb128);
+    bank_update(bank, bs, by4, bx4, sbsz);
     if bank.hits[0] >= 64 || bank.hits[1] >= 16 || bank.avail == 0 {
         return;
     }
@@ -4444,16 +4431,20 @@ mod tests {
             avail: 10,
         };
 
-        bank_update(
-            &mut bank,
-            crate::levels::BlockSize::Bs16x16,
-            0,
-            0,
-            16,
-            false,
-        );
+        bank_update(&mut bank, crate::levels::BlockSize::Bs16x16, 0, 0, 16);
         assert_eq!(bank.hits[1], 0);
-        assert!(bank.avail >= 4);
+        assert_eq!(bank.avail, 4);
+
+        for (sbsz, initial) in [(16, 64), (32, 16), (64, 4)] {
+            let unit_size = sbsz >> 3;
+            bank_update(&mut bank, BlockSize::Bs64x64, 0, sbsz, sbsz);
+            assert_eq!(bank.avail, initial);
+            bank.hits[1] = 3;
+            bank_update(&mut bank, BlockSize::Bs8x8, unit_size / 2, 0, sbsz);
+            assert_eq!((bank.hits[1], bank.avail), (3, initial));
+            bank_update(&mut bank, BlockSize::Bs8x8, unit_size, 0, sbsz);
+            assert_eq!((bank.hits[1], bank.avail), (0, initial + 1));
+        }
     }
 
     #[test]
@@ -4468,7 +4459,7 @@ mod tests {
             avail: 5,
         };
 
-        bank_update(&mut bank, crate::levels::BlockSize::Bs8x8, 4, 4, 16, false);
+        bank_update(&mut bank, crate::levels::BlockSize::Bs8x8, 4, 4, 16);
         assert_eq!(bank.hits[1], 0);
         assert!(bank.avail > 5);
     }
@@ -4485,7 +4476,7 @@ mod tests {
             avail: 7,
         };
 
-        bank_update(&mut bank, crate::levels::BlockSize::Bs8x8, 3, 3, 16, false);
+        bank_update(&mut bank, crate::levels::BlockSize::Bs8x8, 3, 3, 16);
         assert_eq!(bank.hits[1], 3);
         assert_eq!(bank.avail, 7);
     }

@@ -3795,7 +3795,7 @@ impl FilterFrameParams {
             uv_stride,
             bw: bw as usize,
             bh: bh as usize,
-            sb128: frame_hdr.sb128 != 0,
+            sb_shift: frame_hdr.sb128,
             ss_hor: ss_hor != 0,
             ss_ver: ss_ver != 0,
             level_y: [db.level_y[0] as i32, db.level_y[1] as i32],
@@ -3956,7 +3956,7 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
             bw as usize,
             bh as usize,
             sby,
-            frame_hdr.sb128 != 0,
+            frame_hdr.sb128,
             fp.ss_hor,
             fp.ss_ver,
             restore_planes != 0,
@@ -4157,7 +4157,7 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
             restoration_p: &frame_hdr.restoration.p,
             gdf_qp_idx: frame_hdr.gdf.qp_idx as i32,
             gdf_scale: frame_hdr.gdf.scale as i32,
-            sb128: frame_hdr.sb128 != 0,
+            sb_shift: frame_hdr.sb128,
             cfl_ds_filter_index: seq_hdr.cfl_ds_filter_index as i32,
             layout: seq_hdr.layout,
             bw,
@@ -8594,15 +8594,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             }
             if recon.seq_hdr.refmv_bank {
                 b.ref_pair = RefPair { pair: -1 };
-                crate::refmvs::bank_add(
-                    &mut recon.rt.bank,
-                    bs,
-                    by,
-                    bx,
-                    fi.sb_step,
-                    fi.sb128 != 0,
-                    &b,
-                );
+                crate::refmvs::bank_add(&mut recon.rt.bank, bs, by, bx, fi.sb_step, &b);
             }
         } else {
             // splat_intraref (decode.c:712-737): invalid mv, ref=-1.
@@ -8662,14 +8654,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
                 );
             }
             if recon.seq_hdr.refmv_bank {
-                crate::refmvs::bank_update(
-                    &mut recon.rt.bank,
-                    bs,
-                    by,
-                    bx,
-                    fi.sb_step,
-                    fi.sb128 != 0,
-                );
+                crate::refmvs::bank_update(&mut recon.rt.bank, bs, by, bx, fi.sb_step);
             }
         }
     }
@@ -8947,15 +8932,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
 
             // refmv bank + splat (decode.c:1307-1322 single-ref).
             if !inferred && recon.seq_hdr.refmv_bank {
-                crate::refmvs::bank_add(
-                    &mut recon.rt.bank,
-                    bs,
-                    by,
-                    bx,
-                    fi.sb_step,
-                    fi.sb128 != 0,
-                    &b,
-                );
+                crate::refmvs::bank_add(&mut recon.rt.bank, bs, by, bx, fi.sb_step, &b);
             }
             warp_bank_add_block(recon, &b);
             // splat_oneref_mv (decode.c:545-597), translational path. Warp/
@@ -9145,15 +9122,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             }
 
             if recon.seq_hdr.refmv_bank {
-                crate::refmvs::bank_add(
-                    &mut recon.rt.bank,
-                    bs,
-                    by,
-                    bx,
-                    fi.sb_step,
-                    fi.sb128 != 0,
-                    &b,
-                );
+                crate::refmvs::bank_add(&mut recon.rt.bank, bs, by, bx, fi.sb_step, &b);
             }
             warp_bank_add_block(recon, &b);
             splat_tworef_mv(recon, &b, bx, by, by4r, bw4, bh4, bs);
@@ -9341,15 +9310,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
 
             // refmv bank add + tworef splat (decode.c:1307-1319).
             if recon.seq_hdr.refmv_bank {
-                crate::refmvs::bank_add(
-                    &mut recon.rt.bank,
-                    bs,
-                    by,
-                    bx,
-                    fi.sb_step,
-                    fi.sb128 != 0,
-                    &b,
-                );
+                crate::refmvs::bank_add(&mut recon.rt.bank, bs, by, bx, fi.sb_step, &b);
             }
             warp_bank_add_block(recon, &b);
             splat_tworef_mv(recon, &b, bx, by, by4r, bw4, bh4, bs);

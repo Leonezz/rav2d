@@ -1746,7 +1746,7 @@ pub struct LrContext<'a, P: Pixel> {
     pub restoration_p: &'a [FhRestorationPlane; 3],
     pub gdf_qp_idx: i32,
     pub gdf_scale: i32,
-    pub sb128: bool,
+    pub sb_shift: u8,
     pub cfl_ds_filter_index: i32,
     pub layout: PixelLayout,
     pub bw: i32,
@@ -2149,7 +2149,7 @@ fn lr_sbrow_plane<P: Pixel>(
     }) << ss_ver;
     // §7.20.1 checks the starting SB of each stripe. A 64-sample UV
     // step can otherwise span two independently activated 64px luma SBs.
-    let max_step = if ctx.use_bru && !ctx.sb128 {
+    let max_step = if ctx.use_bru && ctx.sb_shift == 0 {
         64 >> ss_hor
     } else {
         64
@@ -2223,12 +2223,12 @@ fn lr_sbrow_plane<P: Pixel>(
 }
 
 pub fn lr_sbrow_apply<P: Pixel>(ctx: &LrContext<P>, dst: &mut [&mut [P]; 3], sby: i32) {
-    let start = sby << (6 + ctx.sb128 as i32);
+    let start = sby << (6 + ctx.sb_shift);
     let split = ctx.tiles.horizontal(start >> 2);
     let end = if sby + 1 == ctx.sbh {
         ctx.bh * 4
     } else {
-        start + (64 << ctx.sb128 as i32) - 8
+        start + (64 << ctx.sb_shift) - 8
     };
     let render = |plane: i32, pixels: &mut [P], luma: &[P]| {
         if pixels.is_empty() || ctx.restore_planes & (1 << plane) == 0 {
@@ -3150,7 +3150,7 @@ mod tests {
                         64,
                         64,
                         sby,
-                        true,
+                        frame.sb128,
                         sx != 0,
                         sy != 0,
                         true,
@@ -3158,7 +3158,7 @@ mod tests {
                     let ctx = LrContext {
                         use_bru: false,
                         restoration_p: &frame.restoration.p,
-                        sb128: true,
+                        sb_shift: frame.sb128,
                         gdf_qp_idx: 0,
                         gdf_scale: 0,
                         cfl_ds_filter_index: 3,
