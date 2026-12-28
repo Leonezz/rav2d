@@ -3058,10 +3058,6 @@ fn mt_matches_single_thread() {
     );
 }
 
-// AVM v1.0.0, --enable-bru=1 --enable-tip=0 --cpu-used=4 --lag-in-frames=0
-// --sb-size=64 --end-usage=q --qp=138. All pictures are immediate. Compare
-// packed Y/U/V in display order with avmdec --rawvideo --threads=1
-// --skip-film-grain --output-bit-depth=10. dav2d skips the use_bru bit.
 // Original 8-bit ramps and moving textures, encoded by AVM 1.0.0 with
 // variance AQ segment choices forced at encode time. Whole-stream digests
 // from the unmodified avmdec --threads=1 --rawvideo, packed Y, U, V.
@@ -3094,10 +3090,10 @@ fn bit_exact_segment_inheritance_prediction_and_lossless_cdef() {
         ),
         (
             "segmap-inherit-15.obu",
-            8,
+            16,
             1,
             3,
-            "7efa8df67e56f9cdfc0c12d7f1d3c503",
+            "ed83bdcfb1d17485a274924c4a16b724",
         ),
         (
             "segpred-cdf.obu",
@@ -3126,6 +3122,10 @@ fn bit_exact_segment_inheritance_prediction_and_lossless_cdef() {
     }
 }
 
+// AVM v1.0.0, --enable-bru=1 --enable-tip=0 --cpu-used=4 --lag-in-frames=0
+// --sb-size=64 --end-usage=q --qp=138. All pictures are immediate. Compare
+// packed Y/U/V in display order with avmdec --rawvideo --threads=1
+// --skip-film-grain --output-bit-depth=10. dav2d skips the use_bru bit.
 #[test]
 fn bit_exact_bru_inactive_and_following_inter() {
     // A 96x80 grid alternating between two levels. Hints 3 and 4 update
