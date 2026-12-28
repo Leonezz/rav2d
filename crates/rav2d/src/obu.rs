@@ -406,6 +406,46 @@ pub fn rescale_matrix(dm: &mut [i32; 6], sm: &[i32; 6], in_dist: i32, out_dist: 
     }
 }
 
+/// §5.4.1. The coded rows run from layer 1 through the maximum ID.
+/// Reading the diagonal first puts the base layer in the least significant bit.
+fn dependency_rows(gb: &mut GetBits, rows: &mut [u8], max: u8, present: bool) {
+    rows[0] = 1;
+    for i in 1..=max {
+        rows[usize::from(i)] = if present {
+            gb.get_bits(i32::from(i) + 1) as u8
+        } else {
+            ((2u16 << i) - 1) as u8
+        };
+    }
+}
+
+fn parse_layer_dependencies(hdr: &mut SequenceHeader, gb: &mut GetBits) {
+    let m = hdr.max_mlayer_id;
+    let t = hdr.max_tlayer_id;
+    hdr.mlayer_dependency_present = m > 0 && gb.get_bit() != 0;
+    dependency_rows(
+        gb,
+        &mut hdr.mlayer_dependencies,
+        m,
+        hdr.mlayer_dependency_present,
+    );
+    hdr.tlayer_dependency_present = t > 0 && gb.get_bit() != 0;
+    hdr.multi_tlayer_dependency_map_present =
+        hdr.tlayer_dependency_present && m > 0 && gb.get_bit() != 0;
+    for layer in 0..=usize::from(m) {
+        if layer == 0 || hdr.multi_tlayer_dependency_map_present {
+            dependency_rows(
+                gb,
+                &mut hdr.tlayer_dependencies[layer],
+                t,
+                hdr.tlayer_dependency_present,
+            );
+        } else {
+            hdr.tlayer_dependencies[layer] = hdr.tlayer_dependencies[0];
+        }
+    }
+}
+
 pub fn parse_seq_hdr(gb: &mut GetBits, strict: bool) -> Result<SequenceHeader> {
     let mut hdr = SequenceHeader::default();
 
@@ -453,6 +493,22 @@ pub fn parse_seq_hdr(gb: &mut GetBits, strict: bool) -> Result<SequenceHeader> {
         hdr.still_picture = gb.get_bit() != 0;
         hdr.max_tlayer_id = gb.get_bits(2) as u8;
         hdr.max_mlayer_id = gb.get_bits(3) as u8;
+        if hdr.max_mlayer_id != 0 {
+            let n = hdr.max_mlayer_id.ilog2() + 1;
+            hdr.seq_max_mlayer_cnt_minus_1 = gb.get_bits(n as i32) as u8;
+            // Annex A limits the number of active layers, not their IDs.
+            let max_count = match hdr.profile {
+                0 => 1,
+                1 | 3 | 4 => 2,
+                2 => 3,
+                _ => 8,
+            };
+            if hdr.seq_max_mlayer_cnt_minus_1 > hdr.max_mlayer_id
+                || hdr.seq_max_mlayer_cnt_minus_1 >= max_count
+            {
+                return Err(Rav2dError::InvalidData);
+            }
+        }
         hdr.monotonic = gb.get_bit() != 0;
     }
 
@@ -482,35 +538,7 @@ pub fn parse_seq_hdr(gb: &mut GetBits, strict: bool) -> Result<SequenceHeader> {
         }
     }
 
-    if hdr.max_tlayer_id > 0 {
-        hdr.tlayer_dependency_present = gb.get_bit() != 0;
-        if hdr.tlayer_dependency_present {
-            for n in 1..hdr.max_tlayer_id as usize {
-                hdr.tlayer_dependencies[n] = gb.get_bits(n as i32) as u8;
-            }
-        } else {
-            let mut mask = !0u32;
-            for n in 1..hdr.max_tlayer_id as usize {
-                hdr.tlayer_dependencies[n] = (!mask) as u8;
-                mask <<= 1;
-            }
-        }
-    }
-
-    if hdr.max_mlayer_id > 0 {
-        hdr.mlayer_dependency_present = gb.get_bit() != 0;
-        if hdr.mlayer_dependency_present {
-            for n in 1..hdr.max_mlayer_id as usize {
-                hdr.mlayer_dependencies[n] = gb.get_bits(n as i32) as u8;
-            }
-        } else {
-            let mut mask = !0u32;
-            for n in 1..hdr.max_mlayer_id as usize {
-                hdr.mlayer_dependencies[n] = (!mask) as u8;
-                mask <<= 1;
-            }
-        }
-    }
+    parse_layer_dependencies(&mut hdr, gb);
 
     hdr.sb128 = if gb.get_bit() != 0 {
         2
@@ -908,7 +936,7 @@ fn display_order(
                 v.temporal_layers & (1 << other.tlayer_id) != 0
                     && v.embedded_layers & (1 << other.mlayer_id) != 0
             }
-            None => other.tlayer_id <= hdr.tlayer_id && other.mlayer_id <= hdr.mlayer_id,
+            None => seq.allows_reference(hdr, other),
         })
         .map(|other| other.display_order_hint)
         .max()
@@ -926,16 +954,14 @@ fn display_order(
 }
 
 /// §6.17 compares every valid slot, including hidden and unselected
-/// pictures. An explicit dependency table needs the source adapter's view.
+/// pictures. Dependency filtering only applies to the wrap anchor.
 fn check_bru_order(
     seq: &SequenceHeader,
     refs: &[RefState; NUM_REF_FRAMES],
     order: i32,
     view: Option<OrderHintContext>,
 ) -> Result<()> {
-    if (view.is_none() && (seq.mlayer_dependency_present || seq.tlayer_dependency_present))
-        || valid_order_sources(seq, refs, view).any(|other| order < other.display_order_hint)
-    {
+    if valid_order_sources(seq, refs, view).any(|other| order < other.display_order_hint) {
         return Err(Rav2dError::InvalidData);
     }
     Ok(())
@@ -1020,6 +1046,18 @@ pub fn parse_frame_hdr(
         SUBSET_MASKS_UV, SUBSET_MASKS_Y, WIENER_NS_FILTERS,
     };
 
+    // §6.2.2. Key and switching pictures are always temporal base
+    // pictures, including sequences with separate T maps for each M.
+    if layers.0 > seqhdr.max_tlayer_id
+        || layers.1 > seqhdr.max_mlayer_id
+        || (layers.0 != 0
+            && matches!(
+                obu_type,
+                ObuType::ClosedLoopKf | ObuType::OpenLoopKf | ObuType::Switch | ObuType::Ras
+            ))
+    {
+        return Err(Rav2dError::InvalidData);
+    }
     let mut hdr = FrameHeader {
         tlayer_id: layers.0,
         mlayer_id: layers.1,
@@ -1101,6 +1139,10 @@ pub fn parse_frame_hdr(
                 hdr.frame_type = FrameType::Key;
             }
             ObuType::Ras | ObuType::Switch => {
+                // A switching layer cannot depend on a lower embedded layer.
+                if (0..hdr.mlayer_id).any(|m| seqhdr.affected_by_switch(hdr.mlayer_id, m)) {
+                    return Err(Rav2dError::InvalidData);
+                }
                 hdr.frame_type = FrameType::Switch;
                 hdr.restricted_prediction_switch = gb.get_bit() != 0;
             }
@@ -1178,14 +1220,10 @@ pub fn parse_frame_hdr(
         }
     } else if hdr.frame_type == FrameType::Switch {
         hdr.refresh_frame_flags = gb.get_bits(seqhdr.ref_frames as i32) as u16;
-    } else if obu_type == ObuType::OpenLoopKf || seqhdr.max_mlayer_id > 0 {
-        if seqhdr.short_refresh_frame_flags {
-            hdr.refresh_frame_flags = 1 << gb.get_bits(seqhdr.ref_frames_log2 as i32);
-        } else {
-            hdr.refresh_frame_flags = gb.get_bits(seqhdr.ref_frames as i32) as u16;
-        }
     } else if seqhdr.short_refresh_frame_flags {
-        let refresh = gb.get_bit() != 0;
+        // A key in an embedded sequence also refreshes one slot. The
+        // presence flag is only signalled on non-key, non-switch frames.
+        let refresh = hdr.frame_type == FrameType::Key || gb.get_bit() != 0;
         if refresh {
             let refresh_idx = gb.get_bits(seqhdr.ref_frames_log2 as i32);
             if refresh_idx >= seqhdr.ref_frames as u32 {
@@ -1236,6 +1274,9 @@ pub fn parse_frame_hdr(
         for n in 0..hdr.n_ref_frames as usize {
             let slot = ref_slot(refs, hdr.refidx[n] as i32)?;
             let refhdr = slot.p.frame_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
+            if !seqhdr.allows_reference(&hdr, refhdr) {
+                return Err(Rav2dError::InvalidData);
+            }
             if view.is_none()
                 && (slot.restricted
                     || (hdr.restricted_prediction_switch
@@ -2628,7 +2669,6 @@ pub fn get_ref_frames(
     }
 
     let mlayer = hdr.mlayer_id as i32;
-    let tlayer = hdr.tlayer_id as i32;
     let w = hdr.width;
     let h = hdr.height;
     let mut minq = 512i32;
@@ -2649,22 +2689,10 @@ pub fn get_ref_frames(
         }
         let refhdr = refhdr_arc.as_ref();
 
-        if seqhdr.tlayer_dependency_present {
-            if seqhdr.tlayer_dependencies[tlayer as usize] & (1 << refhdr.tlayer_id) == 0 {
-                continue;
-            }
-        } else if tlayer < refhdr.tlayer_id as i32 {
+        if !seqhdr.allows_reference(hdr, refhdr) {
             continue;
         }
-
         let ref_mlayer = refhdr.mlayer_id;
-        if seqhdr.mlayer_dependency_present {
-            if seqhdr.mlayer_dependencies[mlayer as usize] & (1 << ref_mlayer) == 0 {
-                continue;
-            }
-        } else if mlayer < ref_mlayer as i32 {
-            continue;
-        }
 
         if refs[n].restricted {
             if have_resolution {
@@ -2998,6 +3026,10 @@ pub fn parse_obus(
     }
 
     let obu_type = u32_to_obu_type(obu_type_raw);
+    if matches!(obu_type, Some(ObuType::SeqHdr | ObuType::Td)) && (tlayer_id != 0 || mlayer_id != 0)
+    {
+        return Err(Rav2dError::InvalidData);
+    }
     if c.n_tiles != 0 && matches!(obu_type, Some(ObuType::SeqHdr | ObuType::Td)) {
         return Err(Rav2dError::InvalidData);
     }
@@ -3558,7 +3590,11 @@ mod tests {
             1
         );
         seq.tlayer_dependency_present = true;
-        assert!(bru_display_order(&seq, &refs, ObuType::TileGrp, &hdr, 1).is_err());
+        seq.tlayer_dependencies[0][0] = 1;
+        assert_eq!(
+            bru_display_order(&seq, &refs, ObuType::TileGrp, &hdr, 1).unwrap(),
+            1
+        );
     }
 
     #[test]
@@ -4044,7 +4080,7 @@ mod tests {
         let mut seqhdr = SequenceHeader::default();
         seqhdr.order_hint_n_bits = 8;
         seqhdr.tlayer_dependency_present = true;
-        seqhdr.tlayer_dependencies[1] = 0b01; // layer 1 depends on layer 0 only
+        seqhdr.tlayer_dependencies[0][1] = 0b01; // layer 1 depends on layer 0 only
         let refs = make_refs_with(&[
             (0, {
                 let mut fh = make_ref_hdr(2, FrameType::Inter, 320, 240, 50);
@@ -4053,12 +4089,12 @@ mod tests {
             }),
             (1, {
                 let mut fh = make_ref_hdr(3, FrameType::Inter, 320, 240, 50);
-                fh.tlayer_id = 2;
+                fh.tlayer_id = 1;
                 fh
             }),
         ]);
         let n = get_ref_frames(&mut hdr, &seqhdr, &refs, false);
-        // ref 1 (tlayer=2) should be filtered out since dep mask only allows layer 0
+        // ref 1 (tlayer=1) should be filtered out since dep mask only allows layer 0
         assert_eq!(n, 1);
         assert_eq!(hdr.refidx[0], 0);
     }
@@ -4327,20 +4363,53 @@ mod tests {
     }
 
     #[test]
-    fn test_seq_hdr_layer_deps_parsed() {
-        // Verify that parse_seq_hdr stores layer dependency defaults
-        // when tlayer_dependency_present=false
-        let mut seqhdr = SequenceHeader::default();
-        seqhdr.max_tlayer_id = 3;
-        seqhdr.tlayer_dependency_present = false;
-        // defaults: dep[1]=0, dep[2]=1, dep[3]=3 (each depends on all lower layers)
-        let mut mask = !0u32;
-        for n in 1..3usize {
-            seqhdr.tlayer_dependencies[n] = (!mask) as u8;
-            mask <<= 1;
-        }
-        assert_eq!(seqhdr.tlayer_dependencies[1], 0);
-        assert_eq!(seqhdr.tlayer_dependencies[2], 1);
+    fn layer_maps_include_diagonals_and_the_final_row() {
+        let mut seq = SequenceHeader {
+            max_mlayer_id: 1,
+            max_tlayer_id: 2,
+            ..Default::default()
+        };
+        // M=[1,01], separate T maps [1,11,101] and [1,01,110], sentinel 1.
+        let mut gb = GetBits::new(&[0b10111111, 0b01011101]);
+        parse_layer_dependencies(&mut seq, &mut gb);
+        assert_eq!(gb.get_bit(), 1);
+        assert!(seq.multi_tlayer_dependency_map_present);
+        assert_eq!(&seq.mlayer_dependencies[..2], &[1, 1]);
+        assert_eq!(seq.tlayer_dependencies[0], [1, 3, 5, 0]);
+        assert_eq!(seq.tlayer_dependencies[1], [1, 1, 6, 0]);
+        let current = FrameHeader {
+            mlayer_id: 1,
+            tlayer_id: 2,
+            ..Default::default()
+        };
+        assert!(!seq.allows_reference(&current, &current));
+        assert!(!seq.allows_reference(&current, &FrameHeader::default()));
+        assert!(seq.allows_reference(
+            &current,
+            &FrameHeader {
+                tlayer_id: 1,
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn sparse_ids_share_or_infer_all_dependency_rows() {
+        let mut seq = SequenceHeader {
+            max_mlayer_id: 7,
+            max_tlayer_id: 3,
+            ..Default::default()
+        };
+        // Default M, one shared T map [1,10,011,1010], sentinel 101.
+        let mut gb = GetBits::new(&[0b01010011, 0b10101010]);
+        parse_layer_dependencies(&mut seq, &mut gb);
+        assert_eq!(gb.get_bits(3), 5);
+        assert_eq!(seq.mlayer_dependencies, [1, 3, 7, 15, 31, 63, 127, 255]);
+        assert_eq!(seq.tlayer_dependencies, [[1, 2, 3, 10]; 8]);
+        let mut gb = GetBits::new(&[0b00100000]);
+        parse_layer_dependencies(&mut seq, &mut gb);
+        assert_eq!(gb.get_bit(), 1);
+        assert_eq!(seq.tlayer_dependencies, [[1, 3, 7, 15]; 8]);
     }
 
     fn default_refs() -> [RefState; crate::headers::NUM_REF_FRAMES] {

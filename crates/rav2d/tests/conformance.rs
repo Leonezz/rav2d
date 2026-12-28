@@ -3144,6 +3144,50 @@ fn bit_exact_switch_and_ras_reference_history() {
     }
 }
 
+// AVM v1.0.0 tiles, repacked with §5.4.1 dependency rows. Two layers
+// of 64x64 8-bit I420; the switching clips use --enable-sframe=1,
+// --sframe-dist=1, --lag-in-frames=0, --qp=128. Each MD5 covers the
+// ordered display planes from avmdec, not a sorted set of frames.
+#[test]
+fn embedded_and_temporal_layers_keep_their_own_reference_masks() {
+    for (name, count, md5) in [
+        (
+            "mt-direct-dependencies.obu",
+            4,
+            "0c8fd019a27c120940b4dc3fcc81aa8b",
+        ),
+        (
+            "ras-m7-restricted.obu",
+            4,
+            "a587d1327cadb8bfe9647e678ffa195b",
+        ),
+        (
+            "switch-empty-intra.obu",
+            3,
+            "9d177f2f6a23306583c227bbfba39680",
+        ),
+    ] {
+        check_square_display(name, 64, 1, count, md5);
+    }
+}
+
+#[test]
+fn empty_switch_reference_list_cannot_predict_an_inter_block() {
+    use rav2d::{Data, Decoder, Rav2dError, Settings};
+
+    // The M1 switch has no self dependency and explicitly signals zero
+    // references, but this tile attempts to read one (§6.19.7.11).
+    let input = include_bytes!("data/switch-empty-inter.obu");
+    let mut decoder = Decoder::open(&Settings::default()).unwrap();
+    decoder.send_data(Some(Data::wrap(input.to_vec()))).unwrap();
+    decoder.get_picture().unwrap();
+    decoder.get_picture().unwrap();
+    assert!(matches!(
+        decoder.get_picture(),
+        Err(Rav2dError::InvalidData)
+    ));
+}
+
 fn check_square_display(name: &str, side: i32, layout: i32, count: usize, md5: &str) {
     for threads in [1, 4] {
         let frames = decode_threaded_output(&data(name), threads, false, false);

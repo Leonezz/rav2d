@@ -372,7 +372,10 @@ pub struct SequenceHeader {
     pub max_mlayer_id: u8,
     pub tlayer_dependency_present: bool,
     pub mlayer_dependency_present: bool,
-    pub tlayer_dependencies: [u8; 8],
+    pub seq_max_mlayer_cnt_minus_1: u8,
+    pub multi_tlayer_dependency_map_present: bool,
+    /// §5.4.1. Each embedded layer selects its own temporal dependency map.
+    pub tlayer_dependencies: [[u8; 4]; 8],
     pub mlayer_dependencies: [u8; 8],
     pub monotonic: bool,
     pub max_width: i32,
@@ -838,6 +841,21 @@ pub struct FrameHeader {
 }
 
 impl SequenceHeader {
+    /// §5.18.2 and §7.8 use the current picture's direct dependencies.
+    /// The self bit can be absent even when the layer itself is present.
+    pub(crate) fn allows_reference(&self, current: &FrameHeader, source: &FrameHeader) -> bool {
+        let m = usize::from(current.mlayer_id);
+        let t = usize::from(current.tlayer_id);
+        m < self.mlayer_dependencies.len()
+            && t < self.tlayer_dependencies[m].len()
+            && source.mlayer_id <= current.mlayer_id
+            && source.tlayer_id <= current.tlayer_id
+            && (!self.mlayer_dependency_present
+                || self.mlayer_dependencies[m] & (1 << source.mlayer_id) != 0)
+            && (!self.tlayer_dependency_present
+                || self.tlayer_dependencies[m][t] & (1 << source.tlayer_id) != 0)
+    }
+
     /// §5.4.1 MLayerPresenceMap is the transitive closure of the declared
     /// dependencies. A switch restricts its own layer and its dependents.
     pub(crate) fn affected_by_switch(&self, layer: u8, switch: u8) -> bool {

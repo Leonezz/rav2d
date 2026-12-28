@@ -6813,6 +6813,11 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             ..Default::default()
         };
     } else if b.is_intra == 0 && !intrabc {
+        // §6.19.7.10–11. An explicit empty list can carry all-intra
+        // blocks, but never infer even reference zero for an inter block.
+        if fi.n_ref_frames == 0 {
+            return Err(());
+        }
         unsafe {
             b.data.inter.amvd = 0;
             b.data.inter.motion_mode = 0; // Translation
