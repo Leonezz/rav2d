@@ -318,6 +318,8 @@ impl Decoder {
     /// Reconstruct an already parsed AV2 bridge (§§5.18.4.2, 7.23).
     /// The target size is the resolved coded size, before cropping.
     /// Supply the original producer's header to guard against stale slots.
+    /// `layers` is the bridge's (temporal, embedded) pair. The caller
+    /// validates the source against the sequence's dependency maps (§6.17.2).
     /// Refresh is atomic and has no presentation or input queue side effects.
     pub fn reconstruct_bridge(
         &mut self,
@@ -325,7 +327,7 @@ impl Decoder {
         producer: &Arc<crate::FrameHeader>,
         size: (u32, u32),
         refresh: u16,
-        tlayer_id: u8,
+        layers: (u8, u8),
     ) -> Result<Arc<Picture>, Rav2dError> {
         if self.drain
             || self.input.has_data()
@@ -337,14 +339,7 @@ impl Decoder {
         {
             return Err(Rav2dError::InvalidParam);
         }
-        crate::decode::bridge::reconstruct(
-            &mut self.ctx,
-            source,
-            producer,
-            size,
-            refresh,
-            tlayer_id,
-        )
+        crate::decode::bridge::reconstruct(&mut self.ctx, source, producer, size, refresh, layers)
     }
 
     /// Submit one frame whose source layer maps, valid reference slots or
@@ -806,7 +801,7 @@ mod tests {
             let header = producer.frame_hdr.as_ref().unwrap();
             if let Some(target) = target {
                 let bridge = decoder
-                    .reconstruct_bridge(0, header, (128, 96), 1 << target, 0)
+                    .reconstruct_bridge(0, header, (128, 96), 1 << target, (0, 0))
                     .unwrap();
                 assert_eq!(
                     decoder.ctx.refs[target]
@@ -865,6 +860,53 @@ mod tests {
     }
 
     #[test]
+    fn bridge_keeps_its_target_layers_and_rejects_unavailable_sources() {
+        // Projected AVM 1.0.0 M0 key with one additional M and T layer.
+        // The adapter signals full refresh masks and resolves dependencies.
+        let key = [
+            0x01, 0x08, 0x19, 0x04, 0x88, 0x0a, 0x24, 0x95, 0x7f, 0xfc, 0x07, 0x98, 0x00, 0x00,
+            0x03, 0xdb, 0xb9, 0xa4, 0x26, 0xaf, 0xce, 0xe7, 0xd4, 0x9b, 0x99, 0x5a, 0x40, 0x00,
+            0x05, 0x40, 0x04, 0x00, 0x00, 0x40, 0x08, 0x48, 0x01, 0x00, 0x00, 0x02, 0x00, 0x44,
+            0x40, 0x20, 0x10, 0xf0, 0x00, 0x11, 0xa4, 0x3c, 0x0b, 0xd7, 0x9d, 0xfc, 0x00, 0x97,
+            0x83, 0x75, 0x57, 0xff, 0xe2, 0x29, 0x0b, 0x23, 0x3a, 0x32, 0xfa, 0x67, 0xf8, 0x6f,
+            0xad, 0xa6, 0x2b, 0x0d, 0x05, 0x1d,
+        ];
+        let mut decoder = Decoder::open(&Settings {
+            n_threads: 1,
+            output_invisible_frames: true,
+            ..Default::default()
+        })
+        .unwrap();
+        decoder.send_data(Some(Data::wrap(key.to_vec()))).unwrap();
+        let key = decoder.get_picture().unwrap();
+        let original = key.frame_hdr.as_ref().unwrap();
+        let bridge = decoder
+            .reconstruct_bridge(0, original, (55, 46), 1 << 5, (1, 1))
+            .unwrap();
+        let header = bridge.frame_hdr.as_ref().unwrap();
+        assert_eq!((header.tlayer_id, header.mlayer_id), (1, 1));
+        assert_eq!(header.display_order_hint, original.display_order_hint);
+        for layers in [(0, 1), (1, 0), (1, 2), (2, 1)] {
+            assert!(matches!(
+                decoder.reconstruct_bridge(5, header, (32, 32), 1 << 5, layers),
+                Err(Rav2dError::InvalidParam)
+            ));
+            assert!(Arc::ptr_eq(
+                decoder.ctx.refs[5].p.pic.as_ref().unwrap(),
+                &bridge
+            ));
+        }
+        let next = decoder
+            .reconstruct_bridge(5, header, (32, 32), 1 << 5, (1, 1))
+            .unwrap();
+        assert_eq!((next.p.w, next.p.h), (32, 32));
+        assert!(Arc::ptr_eq(
+            decoder.ctx.refs[5].p.pic.as_ref().unwrap(),
+            &next
+        ));
+    }
+
+    #[test]
     fn bridge_refresh_is_atomic_and_shares_its_reconstruction() {
         use crate::cdf::{CdfContext, cdf_thread_init_static_qcat};
         use crate::headers::{FrameType, PRIMARY_REF_NONE};
@@ -892,7 +934,7 @@ mod tests {
         ] {
             assert!(
                 decoder
-                    .reconstruct_bridge(source, header, size, mask, 0)
+                    .reconstruct_bridge(source, header, size, mask, (0, 0))
                     .is_err()
             );
             for slot in &decoder.ctx.refs[..3] {
@@ -906,7 +948,7 @@ mod tests {
         pool.end();
         decoder.set_picture_allocator(Arc::new(DefaultPicAllocator::with_pool(pool)));
         assert!(matches!(
-            decoder.reconstruct_bridge(0, original, (80, 77), refresh, 0),
+            decoder.reconstruct_bridge(0, original, (80, 77), refresh, (0, 0)),
             Err(Rav2dError::OutOfMemory)
         ));
         for slot in &decoder.ctx.refs[..3] {
@@ -918,7 +960,7 @@ mod tests {
         }
         decoder.set_picture_allocator(allocator);
         let bridge = decoder
-            .reconstruct_bridge(0, original, (80, 77), refresh, 0)
+            .reconstruct_bridge(0, original, (80, 77), refresh, (0, 0))
             .unwrap();
         assert!(matches!(decoder.get_picture(), Err(Rav2dError::Again)));
         assert!(Arc::ptr_eq(
@@ -952,7 +994,9 @@ mod tests {
         }
         // Replacing one alias must not invalidate the other. A header with
         // a coincident order hint is insufficient to select a stale slot.
-        let replacement = decoder.reconstruct_bridge(1, hdr, (80, 77), 2, 0).unwrap();
+        let replacement = decoder
+            .reconstruct_bridge(1, hdr, (80, 77), 2, (0, 0))
+            .unwrap();
         for plane in 0..3 {
             assert!(
                 bridge
@@ -962,7 +1006,7 @@ mod tests {
         }
         assert!(
             decoder
-                .reconstruct_bridge(1, hdr, (80, 77), refresh, 0)
+                .reconstruct_bridge(1, hdr, (80, 77), refresh, (0, 0))
                 .is_err()
         );
         assert!(Arc::ptr_eq(
@@ -978,7 +1022,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&replacement), 1);
         assert!(
             decoder
-                .reconstruct_bridge(2, hdr, (80, 77), refresh, 0)
+                .reconstruct_bridge(2, hdr, (80, 77), refresh, (0, 0))
                 .is_err()
         );
     }

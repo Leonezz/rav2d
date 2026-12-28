@@ -18,14 +18,16 @@ pub(crate) fn reconstruct(
     producer: &Arc<FrameHeader>,
     (width, height): (u32, u32),
     refresh: u16,
-    tlayer_id: u8,
+    (tlayer_id, mlayer_id): (u8, u8),
 ) -> Result<Arc<Picture>, Rav2dError> {
     let seq = ctx.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
     if source >= seq.ref_frames
         || refresh == 0
         || (u32::from(refresh) >> seq.ref_frames) != 0
         || tlayer_id > seq.max_tlayer_id
-        || seq.max_mlayer_id != 0
+        || mlayer_id > seq.max_mlayer_id
+        || producer.tlayer_id > tlayer_id
+        || producer.mlayer_id > mlayer_id
         || seq.hbd > 1
     {
         return Err(Rav2dError::InvalidParam);
@@ -66,6 +68,7 @@ pub(crate) fn reconstruct(
         display_order_hint: producer.display_order_hint,
         xlayer_id: producer.xlayer_id,
         tlayer_id,
+        mlayer_id,
         ltr_id: -1,
         width: width as i32,
         height: height as i32,
