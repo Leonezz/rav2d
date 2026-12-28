@@ -3866,17 +3866,6 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
 
     // (1) + (2): deblock cols then rows (Av2Filter-driven, db_apply_tmpl.c).
     if deblock_on {
-        // Bottom-of-frame tx-edge crop must run before the rows pass; it mutates
-        // the mask, so it is driven here while we hold `&mut lf.mask`.
-        crate::deblock::deblock_crop_bottom_edge(
-            &mut lf.mask,
-            mask_row,
-            sb256w,
-            bw,
-            bh,
-            sb128,
-            sby,
-        );
         let mut dctx = crate::deblock::DeblockCtx {
             tiles,
             frame_hdr,

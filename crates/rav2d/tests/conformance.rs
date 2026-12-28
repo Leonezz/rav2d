@@ -3274,8 +3274,8 @@ fn bit_exact_large_chroma_blocks() {
 // --lag-in-frames=0 --enable-tip=0. The key frame uses 128px SBs and
 // the inter frame uses 256px SBs. At plane coordinates (x,y) in plane p
 // and frame t, encode 24 + ((p+1)*(2*x+y) + 7*t + 53*p) % 198, except
-// for Cr in the I444 clip where the value is 128. For 10-bit multiply by
-// four and add (x+y+p+t)%4. Hash both avmdec frames.
+// for Cr in the deblocking and restoration clips where the value is 128.
+// For 10-bit multiply by four and add (x+y+p+t)%4. Hash both avmdec frames.
 #[test]
 fn bit_exact_sb256_inter() {
     for (name, size, md5) in [
@@ -3289,6 +3289,17 @@ fn bit_exact_sb256_inter() {
             "sb256-bank-422.obu",
             (264, 16, 8, 2),
             "25e3dbccaf7751df82f3673e2ac71809",
+        ),
+        // At x=64 only eight luma pixels remain to the picture edge.
+        (
+            "sb256-deblock-420-10bit.obu",
+            (72, 136, 10, 1),
+            "9b1965d08b4cd564e5a37357ab1ec825",
+        ),
+        (
+            "sb256-deblock-422.obu",
+            (72, 272, 8, 2),
+            "021a45094f4471e8e109fc09fedde153",
         ),
         // Restoration reads the saved stripe boundary at row 184.
         (

@@ -1652,43 +1652,36 @@ fn setup_thr_rows(
     }
 }
 
-/// Bottom-of-frame crop of overhanging 32-long tx edges (db_apply_tmpl.c:551).
-/// Must run before the rows pass reads `filter_y[1]`. Operates on the mutable
-/// mask, so it is driven from `filter_sbrow` (which holds `&mut lf.mask`).
-pub fn deblock_crop_bottom_edge(
-    mask: &mut [Av2Filter],
-    mask_row: usize,
-    sb256w: i32,
-    bw: i32,
-    bh: i32,
-    sb128: i32,
-    sby: i32,
-) {
-    let y64_start = sby << sb128;
-    let y64_end = imin((sby + 1) << sb128, (bh + 15) >> 4);
-    for y64 in y64_start..y64_end {
-        if (y64 + 1) * 16 + 4 <= bh {
-            continue;
-        }
-        let starty4 = ((y64 * 16) & 0x30) as usize;
-        let h4 = imin(bh - y64 * 16, 16);
-        let luma_crop_y4 = starty4 as i32 + h4 - 2;
-        if luma_crop_y4 < 0 {
-            continue;
-        }
-        for x256 in 0..sb256w as usize {
-            if mask_row + x256 >= mask.len() {
-                break;
-            }
-            let w = imin(64, bw - (x256 as i32) * 64);
-            let yv = &mut mask[mask_row + x256].filter_y[1][luma_crop_y4 as usize];
-            for i in 0..((w + 15) >> 4) as usize {
-                let m = yv[3][i];
-                yv[3][i] = 0;
-                yv[2][i] |= m;
-            }
-        }
+/// §7.17.2 limits the transform size at the right and bottom picture
+/// edges. Measure from the edge to the padded plane boundary (MiCols
+/// or MiRows), in 4x4 units, even when a 64-pixel band ends earlier.
+fn luma_edge_mask(mask: &[[u16; 4]; 5], band: usize, remaining4: i32) -> [u16; 4] {
+    let mut sizes = [mask[0][band], mask[1][band], mask[2][band], mask[3][band]];
+    if remaining4 < 4 {
+        // Less than 16 pixels remain. Treat 32+ as 16.
+        sizes[2] |= sizes[3];
+        sizes[3] = 0;
     }
+    sizes
+}
+
+fn chroma_edge_mask(
+    mask: &[[u16; 4]; 5],
+    band: i32,
+    subsampling: i32,
+    remaining4: i32,
+) -> [u16; 3] {
+    // Two subsampled bands share a 16-bit mask.
+    let index = ((band & 3) >> subsampling) as usize;
+    let shift = (band & subsampling) * 8;
+    let bits = if subsampling != 0 { 0xff } else { 0xffff };
+    let mut sizes: [u16; 3] = std::array::from_fn(|i| (mask[i][index] >> shift) & bits);
+    if remaining4 < 2 {
+        // Less than 8 chroma pixels remain. Treat 16+ as 8.
+        sizes[1] |= sizes[2];
+        sizes[2] = 0;
+    }
+    sizes
 }
 
 fn init_lut_y(ctx: &DeblockCtx, dir: usize, qidx: i32) -> [[u32; 16]; 2] {
@@ -1799,17 +1792,8 @@ fn deblock64_cols<BD: BitDepth>(
                     continue;
                 }
                 let hmask = &col_lflvl.filter_y[0][bx4_base + x];
-                // dav2d indexes the vmask by the sb64 row `y64 & 3`, not by the
-                // packed `y64idx` (which is `(y64 & 3) << 2`, whose low 2 bits are
-                // always 0). For multi-y64 superblock rows this read must select
-                // the correct sb64 sub-row.
-                let sb64y = (y64 & 3) as usize;
-                let vmask = [
-                    hmask[0][sb64y],
-                    hmask[1][sb64y],
-                    hmask[2][sb64y],
-                    hmask[3][sb64y],
-                ];
+                let remaining4 = ctx.bw - x64 * 16 - x as i32;
+                let vmask = luma_edge_mask(hmask, (y64 & 3) as usize, remaining4);
                 let llm = [ll_mask[x], ll_mask[x + 1]];
                 // dav2d's `tile_edge` (= tile_end == x64*16): only the first
                 // column of an x64 that begins a new tile, where avm shortens the
@@ -1910,19 +1894,13 @@ fn deblock64_cols<BD: BitDepth>(
         }
         let cur_off = uv_off + (x64 as usize) * (64 >> ctx.ss_hor) as usize;
         let ls = ctx.uv_stride;
-        let mask_idx = ((y64 & 3) >> ctx.ss_ver) as usize;
-        let mask_shift: u32 = if (y64 & 3) & ctx.ss_ver != 0 { 8 } else { 0 };
-        let bytes_mask: u32 = if ctx.ss_ver != 0 { 0xff } else { 0xffff };
         for x in 0..uv_w4 as usize {
             if !have_left && x == 0 {
                 continue;
             }
             let hmask = &col_lflvl.filter_uv[0][bx4_base + x];
-            let vmask = [
-                ((hmask[0][mask_idx] as u32 >> mask_shift) & bytes_mask) as u16,
-                ((hmask[1][mask_idx] as u32 >> mask_shift) & bytes_mask) as u16,
-                ((hmask[2][mask_idx] as u32 >> mask_shift) & bytes_mask) as u16,
-            ];
+            let remaining4 = ((ctx.bw - x64 * 16) >> ctx.ss_hor) - x as i32;
+            let vmask = chroma_edge_mask(hmask, y64, ctx.ss_ver, remaining4);
             let llm = [ll_mask[x], ll_mask[x + 1]];
             if apply_u {
                 deblock_h_sb64uv_bd(
@@ -2070,12 +2048,8 @@ fn deblock64_rows<BD: BitDepth>(
                     continue;
                 }
                 let row = &col_lflvl.filter_y[1][starty4 + y];
-                let vmask = [
-                    row[0][(x64 & 3) as usize],
-                    row[1][(x64 & 3) as usize],
-                    row[2][(x64 & 3) as usize],
-                    row[3][(x64 & 3) as usize],
-                ];
+                let remaining4 = ctx.bh - y64 * 16 - y as i32;
+                let vmask = luma_edge_mask(row, (x64 & 3) as usize, remaining4);
                 let llm = [ll_mask[y], ll_mask[y + 1]];
                 deblock_v_sb64y_bd(
                     bd,
@@ -2194,19 +2168,13 @@ fn deblock64_rows<BD: BitDepth>(
         }
         let cur_off = uv_off + (x64 as usize) * (64 >> ctx.ss_hor) as usize;
         let ls = ctx.uv_stride;
-        let mask_idx = ((x64 & 3) >> ctx.ss_hor) as usize;
-        let mask_shift: u32 = if (x64 & 3) & ctx.ss_hor != 0 { 8 } else { 0 };
-        let bytes_mask: u32 = if ctx.ss_hor != 0 { 0xff } else { 0xffff };
         for y in 0..uv_h4 as usize {
             if !have_top && y == 0 {
                 continue;
             }
             let row = &col_lflvl.filter_uv[1][(starty4 >> ctx.ss_ver) + y];
-            let vmask = [
-                ((row[0][mask_idx] as u32 >> mask_shift) & bytes_mask) as u16,
-                ((row[1][mask_idx] as u32 >> mask_shift) & bytes_mask) as u16,
-                ((row[2][mask_idx] as u32 >> mask_shift) & bytes_mask) as u16,
-            ];
+            let remaining4 = ((ctx.bh - y64 * 16) >> ctx.ss_ver) - y as i32;
+            let vmask = chroma_edge_mask(row, x64, ctx.ss_hor, remaining4);
             let llm = [ll_mask[y], ll_mask[y + 1]];
             if apply_u {
                 deblock_v_sb64uv_bd(
@@ -2256,8 +2224,6 @@ pub fn deblock_sbrow_cols<BD: BitDepth>(
     let mut y_off = y_off0;
     let mut uv_off = uv_off0;
     for y64 in y64_start..y64_end {
-        // bottom-frame crop must run before the cols pass reads filter_y[1].
-        // (db_apply_tmpl.c performs it inside deblock_sbrow64_cols.)
         deblock64_cols(bd, ctx, p_y, y_off, p_u, p_v, uv_off, y64);
         y_off = (y_off as isize + 64 * ctx.y_stride) as usize;
         uv_off = (uv_off as isize + (64 * ctx.uv_stride >> ctx.ss_ver)) as usize;
@@ -2397,6 +2363,25 @@ mod tests {
     fn test_max_width_uv() {
         assert_eq!(MAX_WIDTH_UV[0], 1);
         assert_eq!(MAX_WIDTH_UV[2], 4);
+    }
+
+    #[test]
+    fn test_edge_mask_limits_use_padded_plane_extent() {
+        let mut mask = [[0; 4]; 5];
+        mask[0][1] = 0x0108;
+        mask[1][1] = 0x0210;
+        mask[2][1] = 0x0420;
+        mask[3][1] = 0x0840;
+        assert_eq!(
+            luma_edge_mask(&mask, 1, 4),
+            [0x0108, 0x0210, 0x0420, 0x0840]
+        );
+        assert_eq!(luma_edge_mask(&mask, 1, 2), [0x0108, 0x0210, 0x0c60, 0]);
+        assert_eq!(chroma_edge_mask(&mask, 1, 0, 2), [0x0108, 0x0210, 0x0420]);
+        // With subsampling, the two bands lie in the same mask word.
+        assert_eq!(chroma_edge_mask(&mask, 2, 1, 2), [8, 16, 32]);
+        assert_eq!(chroma_edge_mask(&mask, 2, 1, 1), [8, 48, 0]);
+        assert_eq!(chroma_edge_mask(&mask, 3, 1, 1), [1, 6, 0]);
     }
 
     #[test]
