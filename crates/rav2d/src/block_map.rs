@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 mod sample;
 pub use crate::headers::FilterMode;
-pub use sample::{PreparedSample, SamplePlan, SampleTap};
+pub use sample::{CompoundBlend, PreparedSample, SamplePlan, SampleTap};
 
 /// A native block motion vector in eighths of a luma sample. A scaled
 /// reference additionally requires coordinate scaling during prediction.
@@ -33,7 +33,7 @@ pub struct BlockReference {
     /// The reference has a different coded extent. In this case the raw
     /// vector alone does not give the displacement between picture grids.
     pub scaled: bool,
-    /// Omitted for warp, masked compound and subblock refinement.
+    /// Omitted for warp, wedge/difference masks and subblock refinement.
     pub translation: Option<Translation>,
 }
 
@@ -72,7 +72,7 @@ pub struct Block {
     /// Inter mode before any implicit optical-flow refinement (§5.20.7.6).
     pub inter_mode: Option<u8>,
     /// Resolved filter selector for translational inter prediction. Use
-    /// [BlockMap::sample_at] or [BlockMap::average_at] to check eligibility.
+    /// [BlockMap::sample_at] or [BlockMap::compound_at] to check eligibility.
     pub interpolation_filter: Option<FilterMode>,
     /// Local inter references only. Neither IBC nor TIP names a normal slot.
     pub references: [Option<BlockReference>; 2],
@@ -147,7 +147,9 @@ const EMPTY: u32 = u32::MAX;
 // Keep the evidence in the existing index, without growing public leaves.
 const PLAIN_LUMA: u32 = 1 << 31;
 const PLAIN_CHROMA: u32 = 1 << 30;
-const INDEX_MASK: u32 = !(PLAIN_LUMA | PLAIN_CHROMA);
+const BACP_LUMA: u32 = 1 << 29;
+const BACP_CHROMA: u32 = 1 << 28;
+const INDEX_MASK: u32 = !(PLAIN_LUMA | PLAIN_CHROMA | BACP_LUMA | BACP_CHROMA);
 
 impl BlockMap {
     /// Leaves in decode order, with no duplicate chroma or reconstruction pass.
@@ -180,17 +182,23 @@ impl BlockMap {
     /// Fractional interpolation is limited to unsplit MC units (up to
     /// 64x64 luma samples).
     pub fn sample_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, SamplePlan)> {
-        self.input_at(plane, x, y, None)
+        let (block, plan, false) = self.input_at(plane, x, y, None)? else {
+            return None;
+        };
+        Some((block, plan))
     }
 
-    /// Two unscaled translations combined by a plain equal-weight average
-    /// (§7.13.3.14). The same plane, filtering and residual checks as
-    /// [Self::sample_at] apply. Each plan belongs to the corresponding
-    /// reference in the leaf. Prepare both inputs before averaging. A masked,
-    /// weighted, refined or split prediction cannot be represented here.
-    pub fn average_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, [SamplePlan; 2])> {
-        let (block, first) = self.input_at(plane, x, y, Some(0))?;
-        let (_, second) = self.input_at(plane, x, y, Some(1))?;
+    /// Two unscaled translations with a plain average or implicit border
+    /// mask (§7.13.3.14). The same plane, filtering and residual checks
+    /// as [Self::sample_at] apply. Prepare both inputs, including one with
+    /// zero weight, before combining. Excludes wedge and difference masks,
+    /// unequal CWP weights, refinement and split prediction units.
+    pub fn compound_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, [SamplePlan; 2])> {
+        let (block, mut first, masked) = self.input_at(plane, x, y, Some(0))?;
+        let (_, mut second, _) = self.input_at(plane, x, y, Some(1))?;
+        if masked {
+            first.apply_implicit_mask(&mut second);
+        }
         Some((block, [first, second]))
     }
 
@@ -200,18 +208,24 @@ impl BlockMap {
         x: u32,
         y: u32,
         leg: Option<u8>,
-    ) -> Option<(&Block, SamplePlan)> {
+    ) -> Option<(&Block, SamplePlan, bool)> {
         let s = self.sampling;
         if plane >= 3 || s.unfiltered & (1 << plane) == 0 {
             return None;
         }
-        let (sx, sy, flag) = if plane == 0 {
-            (0, 0, PLAIN_LUMA)
+        let (sx, sy, plain, mask) = if plane == 0 {
+            (0, 0, PLAIN_LUMA, BACP_LUMA)
         } else {
-            (i32::from(s.ss_hor), i32::from(s.ss_ver), PLAIN_CHROMA)
+            (
+                i32::from(s.ss_hor),
+                i32::from(s.ss_ver),
+                PLAIN_CHROMA,
+                BACP_CHROMA,
+            )
         };
         let (address, block) = self.entry(x.checked_mul(1 << sx)?, y.checked_mul(1 << sy)?)?;
-        if address & flag == 0 || leg.is_some() != block.references[1].is_some() {
+        let masked = address & mask != 0;
+        if (address & plain != 0) == masked || leg.is_some() != block.references[1].is_some() {
             return None;
         }
         let mv = block.references[usize::from(leg.unwrap_or(0))]?.translation?;
@@ -229,7 +243,7 @@ impl BlockMap {
             [block.width >> sx, block.height >> sy],
             leg,
         )?;
-        Some((block, plan))
+        Some((block, plan, masked))
     }
 
     /// Shared allocation in bytes, including both vector capacities and Arc
@@ -254,7 +268,7 @@ struct Builder {
     global_warp: [u8; REFS_PER_FRAME],
     scaled: [bool; REFS_PER_FRAME],
     sampling: Sampling,
-    plain: u32,
+    translation: u32,
 }
 
 impl Capture {
@@ -262,17 +276,17 @@ impl Capture {
         Self(Builder::new(fc, max_bytes, grain))
     }
 
-    /// Only plain single-reference MC and the actual equal-average branch
-    /// can mark a leaf. Split compound units may make different mask choices.
-    pub(crate) fn plain_luma(&mut self) {
+    /// Record the executed MC branch separately for each plane. Split
+    /// compound units can make different choices and remain ineligible.
+    pub(crate) fn translation_luma(&mut self, masked: bool) {
         if let Ok(builder) = &mut self.0 {
-            builder.plain |= PLAIN_LUMA;
+            builder.translation |= if masked { BACP_LUMA } else { PLAIN_LUMA };
         }
     }
 
-    pub(crate) fn plain_chroma(&mut self) {
+    pub(crate) fn translation_chroma(&mut self, masked: bool) {
         if let Ok(builder) = &mut self.0 {
-            builder.plain |= PLAIN_CHROMA;
+            builder.translation |= if masked { BACP_CHROMA } else { PLAIN_CHROMA };
         }
     }
 
@@ -292,7 +306,7 @@ impl Capture {
     ) {
         let Ok(builder) = &mut self.0 else { return };
         if !same_chroma_leaf {
-            builder.plain &= !PLAIN_CHROMA;
+            builder.translation &= !(PLAIN_CHROMA | BACP_CHROMA);
         }
         if bx < 0 || by < 0 || bw <= 0 || bh <= 0 || b.seg_id as usize >= MAX_SEGMENTS {
             self.0 = Err(BlockMapError::Inconsistent);
@@ -352,9 +366,9 @@ impl Builder {
         let stride = cols as usize;
         let count = stride.checked_mul(rows as usize).ok_or(BudgetExceeded)?;
         let bytes = max_bytes.saturating_sub(FIXED_BYTES);
-        // At most one leaf per cell. Reserve INDEX_MASK itself so even
-        // the largest tagged address remains distinct from EMPTY.
-        if count > INDEX_MASK as usize
+        // At most one leaf per cell. A plane uses at most one of its two
+        // flags, so even the final cell index can be distinct from EMPTY.
+        if count > INDEX_MASK as usize + 1
             || count > (bytes.saturating_sub(size_of::<Block>()) / size_of::<u32>())
         {
             return Err(BudgetExceeded);
@@ -399,7 +413,7 @@ impl Builder {
                     | unfiltered(1, header.deblock.level_u == 0)
                     | unfiltered(2, header.deblock.level_v == 0),
             },
-            plain: 0,
+            translation: 0,
         })
     }
 
@@ -431,7 +445,7 @@ impl Builder {
             }
         }
 
-        let plain = std::mem::take(&mut self.plain);
+        let translation = std::mem::take(&mut self.translation);
         let eligible = block.skip_txfm
             && block.prediction == Prediction::Inter
             && matches!(
@@ -443,7 +457,10 @@ impl Builder {
             )
             && (block.references[1].is_none()
                 || block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE);
-        let address = index as u32 | if eligible { plain } else { 0 };
+        let address = index as u32 | if eligible { translation } else { 0 };
+        if address == EMPTY {
+            return Err(Inconsistent);
+        }
         // Retain the actual leaf dimensions, clipping only the 4x4 lookup grid.
         let end = (col + block.width as usize / 4).min(*stride);
         for y in row..(row + block.height as usize / 4).min(rows) {

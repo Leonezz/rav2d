@@ -1,8 +1,8 @@
 #![cfg(feature = "block-map")]
 
 use rav2d::block_map::{
-    BlockMap, BlockMapError, BlockReference, FilterMode, Prediction, SamplePlan, SampleTap,
-    Translation,
+    BlockMap, BlockMapError, BlockReference, CompoundBlend, FilterMode, Prediction, SamplePlan,
+    SampleTap, Translation,
 };
 use rav2d::{Data, Decoder, Picture, Rav2dError, Settings};
 
@@ -92,7 +92,7 @@ fn native_leaves_and_ranked_references() {
     let compound = next(&mut d);
     let masked = compound.at(64, 0).unwrap();
     assert_eq!(masked.prediction, Prediction::Masked);
-    assert_eq!(compound.average_at(0, 64, 0), None);
+    assert_eq!(compound.compound_at(0, 64, 0), None);
     assert!(
         masked
             .references
@@ -138,7 +138,7 @@ fn segment_deltas_edge_padding_and_implied_refinement() {
     }
     let refined = next(&mut d);
     let block = refined.at(8, 16).unwrap();
-    assert_eq!(refined.average_at(0, 8, 16), None);
+    assert_eq!(refined.compound_at(0, 8, 16), None);
     assert_eq!(
         (block.inter_mode, block.prediction),
         (Some(18), Prediction::Refined)
@@ -466,6 +466,64 @@ fn switchable_filters_are_resolved_per_leaf_before_the_map_is_released() {
 }
 
 #[test]
+fn implicit_mask_uses_the_unextended_source_start_on_each_plane() {
+    // AVM 1.0.0 avmenc-b10, display 2 Cb. Same leaf, source displays
+    // 0 and 5. At (22,0) both anchors are outside, even though many FIR
+    // taps are inside. On the next row only the first anchor is inside.
+    let bytes = include_bytes!("data/avmenc/avmenc-b10.obu");
+    for threads in [1, 4] {
+        let mut d = decoder(bytes, threads, true);
+        let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
+        let (picture, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+        let map = map.unwrap();
+        let mut previous = None;
+        for (x, y, first, values, expected) in [
+            (16, 0, 0, [8029, 8254], 516),
+            (22, 0, 1, [8272, 8256], 517),
+            (22, 1, 2, [8272, 8223], 517),
+        ] {
+            assert_eq!(map.compound_at(0, 2 * x, 2 * y), None);
+            assert_eq!(map.compound_at(2, x, y), None);
+            assert_eq!(map.sample_at(1, x, y), None);
+            let (leaf, plans) = map.compound_at(1, x, y).unwrap();
+            assert_eq!(leaf.references.map(|r| r.unwrap().slot), [0, 1]);
+            assert_eq!(plans.map(|p| p.phase()), [[3, 6], [3, 0]]);
+            let [a, b] = [0, 1].map(|i| {
+                let weight = [first, 2 - first][i];
+                let plan = plans[i];
+                assert_eq!(
+                    plan.compound_input(),
+                    Some((i as u8, CompoundBlend::ImplicitMask { weight }))
+                );
+                assert_eq!(plan.prepare(|_| None), None);
+                let mut reads = 0;
+                let value = plan
+                    .prepare(|tap| {
+                        reads += 1;
+                        refs[i]
+                            .plane_row_u16(1, tap.at.1 as usize)?
+                            .get(tap.at.0 as usize)
+                            .copied()
+                    })
+                    .unwrap();
+                assert_eq!(reads, [64, 8][i]);
+                assert_eq!(value.interpolated(), values[i]);
+                value
+            });
+            if let Some(prev) = previous {
+                assert_eq!(a.combine(prev), None);
+            }
+            previous = Some(b);
+            assert_eq!(a.combine(b), Some(expected));
+            assert_eq!(
+                picture.plane_row_u16(1, y as usize).unwrap()[x as usize],
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn average_preserves_both_unrounded_inputs_and_their_own_plane_decisions() {
     // AVM 1.0.0 rawvideo. Coded picture 6 of aspect2 is displayed at
     // index 3. The other checks use display 1. Independently rounding
@@ -541,15 +599,18 @@ fn average_preserves_both_unrounded_inputs_and_their_own_plane_decisions() {
             let refs: Vec<_> = (0..target).map(|_| d.get_picture().unwrap()).collect();
             let (picture, map) = d.get_picture_with_blocks(LIMIT).unwrap();
             let map = map.unwrap();
-            let (block, plans) = map.average_at(plane, x, y).unwrap();
+            let (block, plans) = map.compound_at(plane, x, y).unwrap();
             assert_eq!(map.sample_at(plane, x, y), None);
             assert_eq!(block.references.map(|r| r.unwrap().slot), slots);
             assert_eq!(plans.map(|p| p.phase()), phases);
-            assert_eq!(plans.map(|p| p.average_input()), [Some(0), Some(1)]);
+            assert_eq!(
+                plans.map(|p| p.compound_input()),
+                [0, 1].map(|i| Some((i, CompoundBlend::EqualAverage)))
+            );
             if stream == hbd || (stream == aspect && target == 5) {
                 // The same leaf cannot be traced on filtered Y or Cr.
-                assert_eq!(map.average_at(0, 2 * x, 2 * y), None);
-                assert_eq!(map.average_at(2, x, y), None);
+                assert_eq!(map.compound_at(0, 2 * x, 2 * y), None);
+                assert_eq!(map.compound_at(2, x, y), None);
             }
             drop(map);
             let sample = |pic: &Picture, x, y| {
@@ -581,9 +642,9 @@ fn average_preserves_both_unrounded_inputs_and_their_own_plane_decisions() {
                 assert_eq!(input.interpolated(), values[i]);
                 input
             });
-            assert_eq!(a.average(a), None);
-            assert_eq!(b.average(a), None);
-            assert_eq!(a.average(b), Some(expected));
+            assert_eq!(a.combine(a), None);
+            assert_eq!(b.combine(a), None);
+            assert_eq!(a.combine(b), Some(expected));
             assert_eq!(sample(&picture, x as usize, y as usize), Some(expected));
             let [r0, r1] = values.map(|v| (v + 8) >> 4);
             assert_eq!((r0 + r1 + 1) >> 1, i32::from(expected) + 1);

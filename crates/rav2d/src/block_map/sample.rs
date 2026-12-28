@@ -17,11 +17,24 @@ pub struct SampleTap {
     pub weights: [i8; 2],
 }
 
+/// Actual per-plane blend in AV2 §7.13.3.14.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompoundBlend {
+    EqualAverage,
+    /// Weight of this input in halves (0, 1, or 2). An implicit mask
+    /// can give both inputs equal weights, including outside both pictures.
+    ImplicitMask {
+        weight: u8,
+    },
+}
+
 /// Self-contained input geometry. This does not retain a picture or block map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplePlan {
     bit_depth: u8,
     leg: Option<u8>,
+    // Native six-bit mask for the first input, identical on both plans.
+    mask: Option<u8>,
     origin: [i32; 2],
     phase: [u8; 2],
     extent: [usize; 2],
@@ -63,6 +76,7 @@ impl SamplePlan {
         Some(Self {
             bit_depth,
             leg,
+            mask: None,
             origin,
             phase,
             extent,
@@ -77,9 +91,39 @@ impl SamplePlan {
         self.filter
     }
 
-    /// Reference order (0 or 1) for an average, None for a single prediction.
-    pub fn average_input(&self) -> Option<u8> {
-        self.leg
+    /// Reference order (0 or 1) and effective blend, None for a single prediction.
+    pub fn compound_input(&self) -> Option<(u8, CompoundBlend)> {
+        let leg = self.leg?;
+        let blend = match self.mask {
+            None => CompoundBlend::EqualAverage,
+            Some(mask) => {
+                let first = mask / 32;
+                let weight = if leg == 0 { first } else { 2 - first };
+                CompoundBlend::ImplicitMask { weight }
+            }
+        };
+        Some((leg, blend))
+    }
+
+    pub(super) fn apply_implicit_mask(&mut self, other: &mut Self) {
+        // RefStart + sample offset precedes FIR support and edge extension.
+        // Use the same plane-local mask generator as the MC branch.
+        let [width, height] = self.reference_extent();
+        let mut mask = [0];
+        crate::recon::gen_mask(
+            &mut mask,
+            1,
+            1,
+            1,
+            self.origin[0],
+            self.origin[1],
+            other.origin[0],
+            other.origin[1],
+            width,
+            height,
+        );
+        self.mask = Some(mask[0]);
+        other.mask = self.mask;
     }
 
     /// Horizontal and vertical phases in sixteenths of a component sample.
@@ -114,7 +158,7 @@ impl SamplePlan {
     /// Replay one sample using the decoder's actual filters, rounding and
     /// clipping. Supply values from the indicated source plane in row-major
     /// order. Missing or out-of-range input stops the query and returns None.
-    /// One half of an average has no independent rounded result.
+    /// A compound input has no independent rounded result.
     pub fn predict(&self, read: impl FnMut(SampleTap) -> Option<u16>) -> Option<u16> {
         if self.leg.is_some() {
             return None;
@@ -126,8 +170,8 @@ impl SamplePlan {
         }
     }
 
-    /// Unrounded input for [PreparedSample::average]. Only plans from
-    /// [super::BlockMap::average_at] can be used for this operation.
+    /// Unrounded input for [PreparedSample::combine]. Only plans from
+    /// [super::BlockMap::compound_at] can be used for this operation.
     pub fn prepare(&self, read: impl FnMut(SampleTap) -> Option<u16>) -> Option<PreparedSample> {
         let leg = self.leg?;
         match self.bit_depth {
@@ -233,17 +277,19 @@ impl SamplePlan {
             fractional_bits: mc::intermediate_bits(bd) as u8,
             bit_depth: self.bit_depth,
             leg,
+            mask: self.mask,
         })
     }
 }
 
-/// One high-precision input of an equal-weight average (§7.13.3.14).
+/// One high-precision input of a compound prediction (§7.13.3.14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreparedSample {
     interpolated: i32,
     fractional_bits: u8,
     bit_depth: u8,
     leg: u8,
+    mask: Option<u8>,
 }
 
 impl PreparedSample {
@@ -258,21 +304,28 @@ impl PreparedSample {
     }
 
     /// Supply both prepared inputs of the same sample in reference order.
-    pub fn average(self, other: Self) -> Option<u16> {
-        if (self.leg, other.leg) != (0, 1) || self.bit_depth != other.bit_depth {
+    pub fn combine(self, other: Self) -> Option<u16> {
+        if (self.leg, other.leg) != (0, 1)
+            || self.bit_depth != other.bit_depth
+            || self.mask != other.mask
+        {
             return None;
         }
         match self.bit_depth {
-            8 => self.average_with(BitDepth8, other),
-            10 => self.average_with(BitDepth16::new(10), other),
+            8 => self.combine_with(BitDepth8, other),
+            10 => self.combine_with(BitDepth16::new(10), other),
             _ => None,
         }
     }
 
-    fn average_with<BD: BitDepth>(self, bd: BD, other: Self) -> Option<u16> {
+    fn combine_with<BD: BitDepth>(self, bd: BD, other: Self) -> Option<u16> {
         let mut dst = [BD::Pixel::default()];
         let raw = |p: Self| i16::try_from(p.interpolated - mc::prep_bias(bd)).ok();
-        mc::avg(bd, &mut dst, 1, &[raw(self)?], &[raw(other)?], 1, 1);
+        let (a, b) = ([raw(self)?], [raw(other)?]);
+        match self.mask {
+            Some(mask) => mc::mask_fn(bd, &mut dst, 1, &a, &b, 1, 1, &[mask]),
+            None => mc::avg(bd, &mut dst, 1, &a, &b, 1, 1),
+        }
         Some(dst[0].as_u16())
     }
 }
@@ -311,6 +364,7 @@ fn bilinear_reads_only_two_positions_per_fractional_axis() {
         let plan = SamplePlan {
             bit_depth: 10,
             leg: None,
+            mask: None,
             origin: [0, 0],
             phase,
             extent: [2, 2],

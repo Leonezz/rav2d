@@ -12567,19 +12567,19 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                             w,
                             h,
                         );
-                        // The blend decision is local to this plane. In
-                        // particular an AVG syntax mode may use a BACP mask.
-                        #[cfg(feature = "block-map")]
-                        if let Some((capture, _)) = &mut recon.capture
-                            && !is_opfl
-                            && warp_use == [false; 2]
-                            && motion_mode == MotionMode::Translation as u8
-                            && comp_type == crate::levels::CompInterType::Avg as u8
-                            && refp.iter().all(|p| p.data[0].is_some())
-                            && recon.coef_source != CoefSource::Consume
-                        {
-                            capture.plain_luma();
-                        }
+                    }
+                    // The blend decision is local to this plane. In
+                    // particular an AVG syntax mode may use a BACP mask.
+                    #[cfg(feature = "block-map")]
+                    if let Some((capture, _)) = &mut recon.capture
+                        && !is_opfl
+                        && warp_use == [false; 2]
+                        && motion_mode == MotionMode::Translation as u8
+                        && comp_type == crate::levels::CompInterType::Avg as u8
+                        && refp.iter().all(|p| p.data[0].is_some())
+                        && recon.coef_source != CoefSource::Consume
+                    {
+                        capture.translation_luma(bacp != 0);
                     }
                 } else {
                     mc_w_avg(
@@ -12918,22 +12918,22 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                                 mc_mask(bd, dst, uv_stride, &tmp0[0], &tmp1[0], cw, ch, seg_mask);
                             } else {
                                 mc_avg(bd, dst, uv_stride, &tmp0[0], &tmp1[0], cw, ch);
-                                // Cb selected the mask and Cr reused it. Both
-                                // went through the same unrefined MC branch.
-                                #[cfg(feature = "block-map")]
-                                if let Some((capture, _)) = &mut recon.capture
-                                    && pl == 2
-                                    && has_luma
-                                    && warp_use == [false; 2]
-                                    && motion_mode == MotionMode::Translation as u8
-                                    && comp_type == crate::levels::CompInterType::Avg as u8
-                                    && refp
-                                        .iter()
-                                        .all(|p| p.data[1].is_some() && p.data[2].is_some())
-                                    && recon.coef_source != CoefSource::Consume
-                                {
-                                    capture.plain_chroma();
-                                }
+                            }
+                            // Cb selected the mask and Cr reused it. Both
+                            // went through the same unrefined MC branch.
+                            #[cfg(feature = "block-map")]
+                            if let Some((capture, _)) = &mut recon.capture
+                                && pl == 2
+                                && has_luma
+                                && warp_use == [false; 2]
+                                && motion_mode == MotionMode::Translation as u8
+                                && comp_type == crate::levels::CompInterType::Avg as u8
+                                && refp
+                                    .iter()
+                                    .all(|p| p.data[1].is_some() && p.data[2].is_some())
+                                && recon.coef_source != CoefSource::Consume
+                            {
+                                capture.translation_chroma(chroma_bacp);
                             }
                         }
                     } else {
@@ -15316,7 +15316,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 && refp.data[0].is_some()
                 && recon.coef_source != CoefSource::Consume
             {
-                capture.plain_luma();
+                capture.translation_luma(false);
             }
         }
 
@@ -15588,7 +15588,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 && refp.data[2].is_some()
                 && recon.coef_source != CoefSource::Consume
             {
-                capture.plain_chroma();
+                capture.translation_chroma(false);
             }
         }
 
