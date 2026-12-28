@@ -194,8 +194,9 @@ impl BlockMap {
         Some((block, plan))
     }
 
-    /// Two unscaled translations with plain averaging, an implicit border
-    /// mask or signed CWP (§7.13.3.14). The plane, filtering and residual checks
+    /// Two translations with plain averaging or signed CWP (§7.13.3.14).
+    /// Either reference can be scaled. An implicit border mask requires
+    /// two unscaled references. The plane, filtering and residual checks
     /// as [Self::sample_at] apply. Prepare both inputs, including one with
     /// zero weight, before combining. Excludes wedge and difference masks,
     /// refinement and split prediction units.
@@ -203,7 +204,10 @@ impl BlockMap {
         let (block, mut first, masked) = self.input_at(plane, x, y, Some(0))?;
         let (_, mut second, _) = self.input_at(plane, x, y, Some(1))?;
         if masked {
-            if block.cwp_weight != crate::decode::CWP_EQUAL {
+            if block.cwp_weight != crate::decode::CWP_EQUAL
+                || first.scaled_grid().is_some()
+                || second.scaled_grid().is_some()
+            {
                 return None;
             }
             first.apply_implicit_mask(&mut second);
@@ -457,11 +461,9 @@ impl Builder {
             && block.prediction == Prediction::Inter
             && match block.references {
                 [Some(BlockReference { scaled: false, .. }), None] => true,
-                [Some(_), None]
-                | [
-                    Some(BlockReference { scaled: false, .. }),
-                    Some(BlockReference { scaled: false, .. }),
-                ] => block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE,
+                [Some(_), _] => {
+                    block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE
+                }
                 _ => false,
             };
         let address = index as u32 | if eligible { translation } else { 0 };

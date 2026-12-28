@@ -663,6 +663,139 @@ fn explicit_and_inherited_cwp_keep_their_signed_weights_and_precision() {
 }
 
 #[test]
+fn scaled_compound_preserves_each_grid_and_the_joint_rounding() {
+    // AVM 1.0.0. Five 60x60 I420 frames, 10-bit little endian. For plane
+    // p = 0..2, frame amplitude a in [-4,-3,-2,1,4] and plane (x,y), use
+    // Euclidean remainders and 4*(153 - abs((5*x+4*y+13*p)%80-40)
+    // - abs((3*x-7*y+11*p)%40-20) + a*(abs((x+2*y+7*p)%32-16)-8)).
+    // avmenc --obu --passes=1 --threads=1 --limit=5 --cpu-used=5
+    // --lag-in-frames=10 --kf-max-dist=99 --test-decode=fatal --i420
+    // --profile=0 --width=60 --height=60 --input-chroma-subsampling-x=1
+    // --input-chroma-subsampling-y=1 --bit-depth=10 --input-bit-depth=10
+    // --end-usage=q --qp=130 --resize-mode=2 --resize-kf-denominator=8
+    // --resize-denominator=8 --enable-cwp=1 --enable-onesided-comp=1
+    // and --enable-<tool>=0 for warped-motion, warp-extend, warp-delta,
+    // warp-causal, six-param-warp-delta, opfl-refine, refinemv, tip, bawp,
+    // global-motion, deblocking, cdef, gdf, ccso, restoration, interinter-wedge,
+    // diff-wtd-comp, imp-msk-bld.
+    // avmdec --rawvideo --skip-film-grain --output-bit-depth=10, SHA-256
+    // 771ccc42d8433c1f43f5f102050215758db58c516eb7154972d01e580b2b15f2.
+    let data = include_bytes!("data/compound-grid-10.obu");
+    let cwp = CompoundBlend::Cwp {
+        weight: 12,
+        inherited: false,
+    };
+    for threads in [1, 4] {
+        let mut d = decoder(data, threads, true);
+        let mut refs: Vec<_> = (0..2).map(|_| d.get_picture().unwrap()).collect();
+        for (blend, slots, steps, samples) in [
+            (
+                cwp,
+                [0, 1],
+                [931, 745],
+                [(0, 3, 0, [7454, 9086], 491), (2, 0, 0, [10749, 7009], 613)],
+            ),
+            (
+                CompoundBlend::EqualAverage,
+                [0, 2],
+                [1107, 1218],
+                [
+                    (0, 10, 10, [9308, 8464], 555),
+                    (0, 33, 0, [8299, 8288], 518),
+                ],
+            ),
+        ] {
+            let (picture, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+            let map = map.unwrap();
+            assert!(map.retained_bytes() <= LIMIT);
+            for (plane, x, y, values, expected) in samples {
+                let (block, plans) = map.compound_at(plane, x, y).unwrap();
+                assert!(map.sample_at(plane, x, y).is_none());
+                assert_eq!(block.references.map(|r| r.unwrap().slot), slots);
+                let [a, b] = [0, 1].map(|i| {
+                    let plan = plans[i];
+                    let source = &refs[usize::from(slots[i])];
+                    let grid = plan.scaled_grid().unwrap();
+                    assert_eq!(grid.current_size, [map.coded_width, map.coded_height]);
+                    assert_eq!(grid.reference_size, [source.p.w as u32, source.p.h as u32]);
+                    assert_eq!(grid.step_1024, [steps[i]; 2]);
+                    let weight = if blend == cwp && i == 1 {
+                        CompoundBlend::Cwp {
+                            weight: 4,
+                            inherited: false,
+                        }
+                    } else {
+                        blend
+                    };
+                    assert_eq!(plan.compound_input(), Some((i as u8, weight)));
+                    let mut reads = 0;
+                    let sample = plan
+                        .prepare(|tap| {
+                            reads += 1;
+                            source
+                                .plane_row_u16(plane, tap.at.1 as usize)?
+                                .get(tap.at.0 as usize)
+                                .copied()
+                        })
+                        .unwrap();
+                    if x == 10 && i == 1 {
+                        assert_eq!(plan.phase(), [0, 0]);
+                        assert_eq!(reads, 8);
+                    } else {
+                        assert_eq!(reads, 64);
+                    }
+                    assert_eq!(sample.interpolated(), values[i]);
+                    sample
+                });
+                assert_eq!(a.combine(b), Some(expected));
+                assert_eq!(
+                    picture.plane_row_u16(plane, y as usize).unwrap()[x as usize],
+                    expected
+                );
+                let [a, b] = values.map(|v| (v + 8) >> 4);
+                let first = if blend == cwp { 12 } else { 8 };
+                assert_eq!(
+                    (first * a + (16 - first) * b + 8) >> 4,
+                    i32::from(expected) + 1
+                );
+            }
+            if blend == CompoundBlend::EqualAverage {
+                // A zero-weight load crosses the visible 44-wide second
+                // reference but remains inside its padded 48-wide extent.
+                let (_, [_, plan]) = map.compound_at(0, 34, 0).unwrap();
+                assert_eq!(plan.reference_extent(), [48, 48]);
+                let mut missing = None;
+                assert!(
+                    plan.prepare(|tap| {
+                        if tap.at.0 >= 44 {
+                            missing = Some(tap);
+                            return None;
+                        }
+                        Some(0)
+                    })
+                    .is_none()
+                );
+                assert!(missing.unwrap().weights.contains(&0));
+            }
+            refs.push(picture);
+        }
+    }
+}
+
+#[test]
+fn filtered_resize_does_not_expose_a_compound_plan() {
+    let mut d = decoder(include_bytes!("data/avmenc/avmenc-resize.obu"), 1, true);
+    for _ in 0..3 {
+        d.get_picture().unwrap();
+    }
+    let map = next(&mut d);
+    let block = map.at(32, 24).unwrap();
+    assert!(block.skip_txfm);
+    assert_eq!(block.references.map(|r| r.unwrap().scaled), [true, false]);
+    assert!(map.compound_at(0, 32, 24).is_none());
+}
+
+#[test]
 fn average_preserves_both_unrounded_inputs_and_their_own_plane_decisions() {
     // AVM 1.0.0 rawvideo. Coded picture 6 of aspect2 is displayed at
     // index 3. The other checks use display 1. Independently rounding

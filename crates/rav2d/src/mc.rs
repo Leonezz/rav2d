@@ -1570,10 +1570,47 @@ pub fn prep_8tap_scaled<BD: BitDepth>(
     w: usize,
     h: usize,
     mx: i32,
+    my: i32,
+    dx: i32,
+    dy: i32,
+    filter_type: i32,
+) {
+    prep_8tap_scaled_unit(
+        bd,
+        tmp,
+        tmp_stride,
+        src,
+        src_off,
+        src_stride,
+        w,
+        h,
+        mx,
+        my,
+        dx,
+        dy,
+        filter_type,
+        [w, h],
+    );
+}
+
+// Like put_8tap_scaled_unit, a one-sample query retains the prediction
+// unit's filter widths. Keep the native compound rounding and bias here.
+#[inline(always)]
+pub(crate) fn prep_8tap_scaled_unit<BD: BitDepth>(
+    bd: BD,
+    tmp: &mut [i16],
+    tmp_stride: usize,
+    src: &[BD::Pixel],
+    src_off: usize,
+    src_stride: isize,
+    w: usize,
+    h: usize,
+    mx: i32,
     mut my: i32,
     dx: i32,
     dy: i32,
     filter_type: i32,
+    [filter_w, filter_h]: [usize; 2],
 ) {
     let (phase_shift, bits) = scaled_filter_precision(filter_type);
     let intermediate_bits: i32 = intermediate_bits(bd);
@@ -1591,7 +1628,7 @@ pub fn prep_8tap_scaled<BD: BitDepth>(
 
     for _y in 0..h {
         let src_y = my >> 10;
-        let fv = get_v_filter((my & 0x3ff) >> phase_shift, filter_type, h);
+        let fv = get_v_filter((my & 0x3ff) >> phase_shift, filter_type, filter_h);
 
         while in_y < src_y {
             let old = order[0];
@@ -1604,7 +1641,7 @@ pub fn prep_8tap_scaled<BD: BitDepth>(
             let mut ioff = 0usize;
             let row = order[7];
             for x in 0..w {
-                let fh = get_h_filter(imx >> phase_shift, filter_type, w);
+                let fh = get_h_filter(imx >> phase_shift, filter_type, filter_w);
                 mid[row][x] = if let Some(ref f) = fh {
                     let c = src_p + ioff;
                     let sh = bits - intermediate_bits;

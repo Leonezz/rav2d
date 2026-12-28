@@ -83,7 +83,7 @@ impl SamplePlan {
         let mut phase = [0; 2];
         let mut extent = [0; 2];
         let scaled = if reference.scaled {
-            if leg.is_some() || block.width.max(block.height) > Self::MAX_FRACTIONAL_LUMA_SIDE {
+            if block.width.max(block.height) > Self::MAX_FRACTIONAL_LUMA_SIDE {
                 return None;
             }
             let mut grid = ScaledGrid {
@@ -173,7 +173,7 @@ impl SamplePlan {
         self.filter
     }
 
-    /// Present for a scaled single-reference prediction, even at phase zero.
+    /// Present for each scaled input, even at phase zero.
     pub fn scaled_grid(&self) -> Option<ScaledGrid> {
         self.scaled
     }
@@ -390,13 +390,53 @@ impl SamplePlan {
     ) -> Option<PreparedSample> {
         let (src, off, stride) = self.load(bd, read)?;
         let mut tmp = [0i16];
-        match self.filter {
-            None => mc::prep(bd, &mut tmp, 1, &src, stride, 1, 1),
-            Some(FilterMode::Bilinear) => {
+        match (self.scaled, self.filter) {
+            (Some(grid), mode) => {
+                // Preserve each input's intermediate precision. A rounded
+                // put followed by averaging would lose the low bits.
+                let [mx, my] = self.phase.map(|v| i32::from(v) << 6);
+                let [dx, dy] = grid.step_1024.map(i32::from);
+                let mode = mode?;
+                if mode == FilterMode::Bilinear {
+                    mc::prep_bilin_scaled(
+                        bd,
+                        &mut tmp,
+                        1,
+                        &src,
+                        off,
+                        stride as isize,
+                        1,
+                        1,
+                        mx,
+                        my,
+                        dx,
+                        dy,
+                    );
+                } else {
+                    mc::prep_8tap_scaled_unit(
+                        bd,
+                        &mut tmp,
+                        1,
+                        &src,
+                        off,
+                        stride as isize,
+                        1,
+                        1,
+                        mx,
+                        my,
+                        dx,
+                        dy,
+                        mode as i32,
+                        grid.block_size.map(|v| v as usize),
+                    );
+                }
+            }
+            (None, None) => mc::prep(bd, &mut tmp, 1, &src, stride, 1, 1),
+            (None, Some(FilterMode::Bilinear)) => {
                 let [mx, my] = self.phase.map(i32::from);
                 mc::prep_bilin(bd, &mut tmp, 1, &src, stride, 1, 1, mx, my);
             }
-            Some(mode) => mc::prep_8tap_filtered(
+            (None, Some(mode)) => mc::prep_8tap_filtered(
                 bd,
                 &mut tmp,
                 1,
@@ -554,6 +594,25 @@ fn scaled_bilinear_loads_the_full_window_including_zero_phase() {
         });
         assert_eq!(sample, Some(expected));
         assert_eq!(reads, 4);
+        let leg = SamplePlan {
+            leg: Some(0),
+            ..plan
+        };
+        let mut reads = 0;
+        let prepared = leg
+            .prepare(|tap| {
+                let (x, y) = tap.at;
+                reads += 1;
+                Some((100 + 101 * x + 800 * y) as u16)
+            })
+            .unwrap();
+        assert_eq!(reads, 4);
+        assert_eq!(prepared.fractional_bits(), 4);
+        assert_eq!(
+            prepared.interpolated(),
+            i32::from(expected) * 16 + i32::from(phase[0])
+        );
+        assert_eq!(leg.prepare(|tap| (tap.at != (1, 1)).then_some(100)), None);
     }
 }
 
