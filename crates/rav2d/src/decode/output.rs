@@ -79,8 +79,8 @@ pub(super) fn before_refresh(c: &mut DecoderContext, index: usize) {
 
 /// Apply temporal-unit and switch boundaries to the old slot contents
 /// only after successful reconstruction. A failed frame cannot release them.
-pub(super) fn begin(c: &mut DecoderContext, hdr: &FrameHeader) {
-    let first = std::mem::take(&mut c.first_in_tu);
+pub(super) fn begin(c: &mut DecoderContext, hdr: &FrameHeader, first: bool) {
+    c.first_in_tu = false;
     let leading = hdr.obu_type.is_some_and(ObuType::leading);
     let closed = hdr.obu_type == Some(ObuType::ClosedLoopKf);
     let open = hdr.obu_type == Some(ObuType::OpenLoopKf);
@@ -151,7 +151,7 @@ pub(super) fn immediate(c: &mut DecoderContext, pic: Picture, hdr: &FrameHeader)
 /// A redisplay uses a fresh display copy with the SEF's own grain. It
 /// never overwrites prediction slots, even when showing a key frame.
 pub(crate) fn redisplay(c: &mut DecoderContext, source: Arc<Picture>, hdr: &FrameHeader) {
-    begin(c, hdr);
+    begin(c, hdr, c.first_in_tu);
     if hdr.derive_sef_order_hint {
         mark_shown(c, &source);
     }

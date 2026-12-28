@@ -1175,7 +1175,7 @@ fn parse_frame_hdr(
             producer,
             (width, height),
             refresh,
-            (layers.0, layers.1),
+            layers,
         )
         .map_err(|_| Rav2dError::InvalidData);
     }
@@ -3046,7 +3046,7 @@ fn derive_pri_sec_ref(
     result
 }
 
-const GLOBAL_XLAYER_ID: i32 = 31;
+pub(crate) const GLOBAL_XLAYER_ID: i32 = 31;
 
 fn u32_to_obu_type(v: u32) -> Option<ObuType> {
     match v {

@@ -4388,7 +4388,7 @@ pub fn submit_frame(
     user_qm: Option<std::sync::Arc<crate::quantizer::UserMatrices>>,
 ) -> Result<(), ()> {
     let frame_hdr = c.frame_hdr.clone().ok_or(())?;
-    let shared = reconstruct_and_store(c, n_tc, user_qm, frame_hdr.clone(), FrameInput::Coded)
+    let shared = reconstruct_and_store(c, n_tc, user_qm, frame_hdr.clone(), c.first_in_tu)
         .map_err(|_| ())?;
 
     // Hand the reconstructed picture to the output path, but only if the
@@ -4405,11 +4405,6 @@ pub fn submit_frame(
         output::immediate(c, copy, &frame_hdr);
     }
     Ok(())
-}
-
-enum FrameInput {
-    Coded,
-    Bridge,
 }
 
 // §§5.20.5.2, 7.22. One active reference with a zero vector fills
@@ -4433,7 +4428,7 @@ fn reconstruct_and_store(
     n_tc: i32,
     user_qm: Option<std::sync::Arc<crate::quantizer::UserMatrices>>,
     frame_hdr: std::sync::Arc<FrameHeader>,
-    input: FrameInput,
+    first_in_tu: bool,
 ) -> Result<std::sync::Arc<crate::picture::Picture>, crate::Rav2dError> {
     use crate::Rav2dError;
     use crate::headers::PixelLayout;
@@ -4810,16 +4805,14 @@ fn reconstruct_and_store(
         None
     };
     let refresh = frame_hdr.refresh_frame_flags;
-    let coded = matches!(input, FrameInput::Coded);
-    if coded {
-        output::begin(c, &frame_hdr);
-    }
+    // §5.18.2 includes a bridge in IsRegular even when a demultiplexer
+    // supplied its resolved fields. Commit the open-key window exactly
+    // once, after prediction succeeds and before publishing new slots.
+    output::begin(c, &frame_hdr, first_in_tu);
     let first = refresh.trailing_zeros() as usize;
     for i in 0..crate::headers::NUM_REF_FRAMES {
         if refresh & (1 << i) != 0 {
-            if coded {
-                output::before_refresh(c, i);
-            }
+            output::before_refresh(c, i);
             c.refs[i].restricted = false;
             c.refs[i].p.pic = Some(shared.clone());
             c.refs[i].p.frame_hdr = Some(frame_hdr.clone());

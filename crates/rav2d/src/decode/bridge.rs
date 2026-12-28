@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{FrameInput, ScaledDst, inter_mc_plane_scaled, reconstruct_and_store};
+use super::{ScaledDst, inter_mc_plane_scaled, reconstruct_and_store};
 use crate::{
     FrameHeader, Picture, PixelLayout, Rav2dError,
     headers::{
@@ -20,7 +20,8 @@ pub(crate) fn reconstruct(
     producer: &Arc<FrameHeader>,
     (width, height): (u32, u32),
     refresh: u16,
-    (tlayer_id, mlayer_id): (u8, u8),
+    (tlayer_id, mlayer_id, xlayer_id): (u8, u8, u8),
+    first_in_tu: bool,
 ) -> Result<Arc<Picture>, Rav2dError> {
     let seq = ctx.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
     let hdr = header(
@@ -29,7 +30,7 @@ pub(crate) fn reconstruct(
         producer,
         (width, height),
         refresh,
-        (tlayer_id, mlayer_id),
+        (tlayer_id, mlayer_id, xlayer_id),
     )?;
     let slot = &ctx.refs[usize::from(source)].p;
     let pic = slot.pic.as_ref().ok_or(Rav2dError::InvalidData)?;
@@ -43,6 +44,9 @@ pub(crate) fn reconstruct(
             .is_none_or(|h| !Arc::ptr_eq(h, producer))
         || pic.seq_hdr.as_deref() != Some(seq.as_ref())
         || (producer.width, producer.height) != (pic.p.w, pic.p.h)
+        || ctx
+            .open_key
+            .is_some_and(|window| window.survivors(&ctx.refs) & (1 << source) == 0)
     {
         return Err(Rav2dError::InvalidData);
     }
@@ -55,7 +59,8 @@ pub(crate) fn reconstruct(
     let mut layers = ctx.coded_layers;
     layers.observe(tlayer_id, mlayer_id)?;
     layers.activate(seq, false)?;
-    let picture = reconstruct_and_store(ctx, 1, None, Arc::new(hdr), FrameInput::Bridge)?;
+    let picture =
+        reconstruct_and_store(ctx, 1, None, Arc::new(hdr), first_in_tu || ctx.first_in_tu)?;
     ctx.coded_layers = layers;
     Ok(picture)
 }
@@ -67,7 +72,7 @@ pub(crate) fn header(
     producer: &FrameHeader,
     (width, height): (u32, u32),
     refresh: u16,
-    (tlayer_id, mlayer_id): (u8, u8),
+    (tlayer_id, mlayer_id, xlayer_id): (u8, u8, u8),
 ) -> Result<FrameHeader, Rav2dError> {
     let valid = |size: u32, reference: i32| {
         reference > 0 && (reference as u32).div_ceil(2) <= size && size <= reference as u32
@@ -77,6 +82,7 @@ pub(crate) fn header(
         || (u32::from(refresh) >> seq.ref_frames) != 0
         || tlayer_id > seq.max_tlayer_id
         || mlayer_id > seq.max_mlayer_id
+        || i32::from(xlayer_id) >= crate::obu::GLOBAL_XLAYER_ID
         || seq.hbd > 1
         || !valid(width, producer.width)
         || !valid(height, producer.height)
@@ -96,7 +102,7 @@ pub(crate) fn header(
         frame_type: FrameType::Inter,
         frame_offset: producer.frame_offset,
         display_order_hint: producer.display_order_hint,
-        xlayer_id: producer.xlayer_id,
+        xlayer_id,
         tlayer_id,
         mlayer_id,
         ltr_id: -1,

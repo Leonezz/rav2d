@@ -3519,7 +3519,14 @@ fn bit_exact_high_chroma_bridge_planes() {
                 .unwrap();
             let key = decoder.get_picture().unwrap();
             let bridge = decoder
-                .reconstruct_bridge(0, key.frame_hdr.as_ref().unwrap(), (w, h), 1, (0, 0))
+                .reconstruct_bridge(
+                    0,
+                    key.frame_hdr.as_ref().unwrap(),
+                    (w, h),
+                    1,
+                    (0, 0, 0),
+                    false,
+                )
                 .unwrap();
             let frame = rav2d_picture_planes(&bridge);
             assert_eq!(
