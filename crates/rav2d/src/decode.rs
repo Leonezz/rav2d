@@ -4484,6 +4484,9 @@ pub fn submit_frame(
             && frame_hdr.frame_type == crate::headers::FrameType::Inter
             && seq_hdr.avg_cdf
             && seq_hdr.avg_cdf_type == 0
+            // §5.18.2 set_primary_ref_frame_and_ctx: inactive BRU keeps
+            // the primary CDF without blending the secondary context.
+            && !frame_hdr.bru_inactive()
             && frame_hdr.tip.frame_mode != 2;
         fc.use_pri_sec_cdf = use_pri_sec as i32;
         let pri_ref = frame_hdr.refidx[p_ref_idx as usize] as usize;
@@ -4624,7 +4627,29 @@ pub fn submit_frame(
     // 28 of 41 test vectors (see zettel two-pass-decode-is-off). Turn it back
     // on together with the scheduler, gated by mt_matches_single_thread.
     let n_passes = 1;
-    decode_frame(&mut fc, n_tc, n_passes, in_cdf_ref.as_ref(), qcat)?;
+    if let Some(bru) = frame_hdr.bru.as_ref().filter(|bru| bru.inactive) {
+        // §7.2: retain the new header, context and grain selection. Neither the
+        // old motion field nor the old filter state belongs to the new frame.
+        let src = fc.refp[usize::from(bru.reference)]
+            .pic
+            .as_deref()
+            .ok_or(())?;
+        if src.p.w != frame_hdr.width || src.p.h != frame_hdr.height {
+            return Err(());
+        }
+        copy_picture_planes_mt(src, &mut fc.cur_pic, n_tc as u32);
+        if seq_hdr.ref_frame_mvs {
+            let zero = crate::refmvs::TemporalBlock {
+                r#ref: RefPair {
+                    r: [bru.reference as i8; 2],
+                },
+                ..Default::default()
+            };
+            fc.rf.rp = vec![zero; fc.sb256h as usize * 32 * (fc.b4_stride as usize >> 1)];
+        }
+    } else {
+        decode_frame(&mut fc, n_tc, n_passes, in_cdf_ref.as_ref(), qcat)?;
+    }
 
     // ---- Reference-list + CDF update per refresh_frame_flags (decode.c:5694) ----
     // dav2d performs this UNCONDITIONALLY before launching decode and rolls back
@@ -4863,6 +4888,15 @@ pub(crate) fn clone_picture_mt(
         None => return crate::picture::Picture::new(),
     };
     dst.fgm = src.fgm;
+    copy_picture_planes_mt(src, &mut dst, n_threads);
+    dst
+}
+
+fn copy_picture_planes_mt(
+    src: &crate::picture::Picture,
+    dst: &mut crate::picture::Picture,
+    n_threads: u32,
+) {
     let n_planes = if src.p.layout == crate::headers::PixelLayout::I400 {
         1
     } else {
@@ -4910,7 +4944,6 @@ pub(crate) fn clone_picture_mt(
         }
     }
     crate::thread_task::run_disjoint_jobs(n_threads, jobs);
-    dst
 }
 
 /// Whether a picture carries applicable film-grain params (dav2d `has_grain`,

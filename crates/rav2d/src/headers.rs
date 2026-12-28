@@ -735,6 +735,14 @@ pub struct FhFilmGrain {
     pub seed: u32,
 }
 
+/// Backwards reference update (§5.18.2). The reference is an index into
+/// the current frame's reference list, not a decoded-picture buffer slot.
+#[derive(Debug, Clone, Copy)]
+pub struct FhBru {
+    pub reference: u8,
+    pub inactive: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FrameHeader {
     pub id: u8,
@@ -779,6 +787,7 @@ pub struct FrameHeader {
     pub tmvp_sample_step: u8,
     pub opfl_refine_type: u8,
     pub tip: FhTip,
+    pub bru: Option<FhBru>,
     pub sb128: u8,
     pub tiling: FhTiling,
     pub quant: FhQuant,
@@ -804,6 +813,10 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    pub(crate) fn bru_inactive(&self) -> bool {
+        self.bru.as_ref().is_some_and(|bru| bru.inactive)
+    }
+
     pub fn is_inter_or_switch(&self) -> bool {
         (self.frame_type as u8) & 1 != 0
     }

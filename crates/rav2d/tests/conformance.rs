@@ -3082,3 +3082,28 @@ fn mt_matches_single_thread() {
         "mt_matches_single_thread: {checked} decode configs byte-identical (n_threads 1 vs 4)"
     );
 }
+
+// AVM v1.0.0, --enable-bru=1 --enable-tip=0 --cpu-used=4 --lag-in-frames=0
+// --sb-size=64 --end-usage=q --qp=138. All pictures are immediate. Compare
+// packed Y/U/V in display order with avmdec --rawvideo --threads=1
+// --skip-film-grain --output-bit-depth=10. dav2d skips the use_bru bit.
+#[test]
+fn bit_exact_bru_inactive_and_following_inter() {
+    // A 96x80 grid alternating between two levels. Hints 3 and 4 update
+    // different slots without tile data. Hint 5 uses the saved primary CDF.
+    let path = data("bru-inactive-10bit.obu");
+    for threads in [1, 4] {
+        let frames = rav2d_decode_threads(&path, threads, false);
+        assert_eq!(frames.len(), 6);
+        let mut output = Md5::new();
+        for frame in &frames {
+            assert_eq!((frame.w, frame.h, frame.bpc, frame.layout), (96, 80, 10, 1));
+            for plane in &frame.planes {
+                output.update(plane);
+            }
+        }
+        assert_eq!(frames[3].planes, frames[1].planes);
+        assert_eq!(frames[4].planes, frames[2].planes);
+        assert_eq!(output.finish(), "3c531ce657a23a6c9e70d68a8653f9c4");
+    }
+}

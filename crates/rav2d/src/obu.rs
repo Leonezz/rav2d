@@ -867,6 +867,79 @@ fn tip_quantization(a: &FhQuant, b: &FhQuant) -> FhQuant {
     }
 }
 
+/// §5.18.2 and §6.17. Resolve the update against the final prediction list,
+/// after the frame dimensions have been decoded.
+fn parse_bru(
+    hdr: &mut FrameHeader,
+    seq: &SequenceHeader,
+    refs: &[RefState; NUM_REF_FRAMES],
+    gb: &mut GetBits,
+) -> Result<()> {
+    let count = hdr.n_ref_frames;
+    if count == 0 || hdr.show_immediate == 0 {
+        return Err(Rav2dError::InvalidData);
+    }
+    let reference = if count == 1 {
+        0
+    } else {
+        gb.get_bits((count - 1).ilog2() as i32 + 1) as u8
+    };
+    let list = &hdr.refidx[..usize::from(count)];
+    let slot = *list
+        .get(usize::from(reference))
+        .ok_or(Rav2dError::InvalidData)?;
+    let src = ref_slot(refs, i32::from(slot))?
+        .p
+        .frame_hdr
+        .as_ref()
+        .ok_or(Rav2dError::InvalidData)?;
+    if (src.width, src.height) != (hdr.width, hdr.height)
+        || hdr.refresh_frame_flags & (1 << slot) == 0
+        || refs[..usize::from(seq.ref_frames)].iter().any(|state| {
+            state.p.frame_hdr.as_ref().is_some_and(|other| {
+                get_poc_diff(
+                    i32::from(seq.order_hint_n_bits),
+                    i32::from(hdr.frame_offset),
+                    i32::from(other.frame_offset),
+                ) < 0
+            })
+        })
+    {
+        return Err(Rav2dError::InvalidData);
+    }
+    for (i, &other) in list.iter().enumerate() {
+        if i != usize::from(reference)
+            && ref_slot(refs, i32::from(other))?
+                .p
+                .frame_hdr
+                .as_ref()
+                .is_some_and(|other| Arc::ptr_eq(src, other))
+        {
+            return Err(Rav2dError::InvalidData);
+        }
+    }
+    let inactive = gb.get_bit() != 0;
+    hdr.bru = Some(FhBru {
+        reference,
+        inactive,
+    });
+    if inactive {
+        hdr.quant = FhQuant {
+            yac: src.quant.yac,
+            uac_delta: src.quant.uac_delta,
+            vac_delta: src.quant.vac_delta,
+            ..Default::default()
+        };
+        hdr.gmv.m.fill(crate::tables::DEFAULT_WM_PARAMS);
+        hdr.sb128 = seq.sb128;
+        hdr.disable_cdf_update = 1;
+        select_primary_refs(hdr, seq, refs);
+    } else {
+        return Err(Rav2dError::InvalidData);
+    }
+    Ok(())
+}
+
 pub fn parse_frame_hdr(
     seqhdr: &SequenceHeader,
     refs: &[RefState; crate::headers::NUM_REF_FRAMES],
@@ -1075,10 +1148,19 @@ pub fn parse_frame_hdr(
             hdr.n_ref_frames = get_ref_frames(&mut hdr, seqhdr, refs, true) as u8;
         }
 
-        // base_resolution_update (AV2 §5.9.6): not parsed by the reference decoder
-        // dav2d either (obu.c:1219 `// FIXME bru`). No bits are consumed here in the
-        // reference, so none are consumed here. Match dav2d exactly.
+        if seqhdr.bru
+            && hdr.frame_type == FrameType::Inter
+            && !matches!(
+                obu_type,
+                ObuType::Tip | ObuType::LeadingTip | ObuType::Bridge
+            )
+            && gb.get_bit() != 0
+        {
+            parse_bru(&mut hdr, seqhdr, refs, gb)?;
+        }
+    }
 
+    if hdr.is_inter_or_switch() && !hdr.bru_inactive() {
         if seqhdr.ref_frame_mvs {
             hdr.use_ref_frame_mvs = gb.get_bit() as u8;
         }
@@ -1200,7 +1282,7 @@ pub fn parse_frame_hdr(
         }
     }
 
-    if !tip_output_frame {
+    if !tip_output_frame && !hdr.bru_inactive() {
         // screen content tools
         hdr.allow_screen_content_tools = if seqhdr.screen_content_tools == AdaptiveBoolean::Adaptive
         {
@@ -1991,7 +2073,7 @@ pub fn parse_frame_hdr(
                 mat[1] = gb.get_bits_subexp(ref_mat[1] >> 13, 0x4000) * 8192;
             }
         }
-    } // end !tip_output_frame
+    } // end coded frame tools
 
     // grain
     if seqhdr.film_grain_present && (hdr.show_immediate != 0 || hdr.show_implicit != 0) {
@@ -2822,8 +2904,20 @@ pub fn parse_obus(
             c.n_tile_data = 0;
             c.n_tiles = 0;
 
+            let inactive = c.frame_hdr.as_ref().is_some_and(|hdr| hdr.bru_inactive());
+            let header_only = header_only || inactive;
             if header_only {
-                check_trailing_bits(&mut gb, c.strict_std_compliance)?;
+                check_trailing_bits(&mut gb, c.strict_std_compliance || inactive)?;
+                if inactive {
+                    while gb.pos() % 8 != 0 {
+                        if gb.get_bit() != 0 || gb.has_error() {
+                            return Err(Rav2dError::InvalidData);
+                        }
+                    }
+                    if gb.remaining_slice().iter().any(|&byte| byte != 0) {
+                        return Err(Rav2dError::InvalidData);
+                    }
+                }
             }
 
             if let Some(ref fh) = c.frame_hdr
@@ -2967,7 +3061,7 @@ pub fn parse_obus(
             c.frame_hdr = None;
         } else {
             let total_tiles = fh.tiling.t.cols as i32 * fh.tiling.t.rows as i32;
-            let frame_without_data = fh.tip.frame_mode == 2;
+            let frame_without_data = fh.tip.frame_mode == 2 || fh.bru_inactive();
             if c.n_tiles == total_tiles || frame_without_data {
                 if !frame_without_data && c.n_tile_data == 0 {
                     return Err(Rav2dError::InvalidData);
@@ -3038,6 +3132,53 @@ mod tests {
         assert_eq!(tile_log2(64, 128), 1);
         assert_eq!(tile_log2(64, 256), 2);
         assert_eq!(tile_log2(1, 4), 2);
+    }
+
+    #[test]
+    fn bru_checks_the_final_reference_list_before_inheriting_quantizers() {
+        let seq = SequenceHeader {
+            ref_frames: 3,
+            order_hint_n_bits: 7,
+            ..Default::default()
+        };
+        let mut refs: [RefState; NUM_REF_FRAMES] = Default::default();
+        let src = FrameHeader {
+            width: 96,
+            height: 80,
+            quant: FhQuant {
+                yac: 171,
+                uac_delta: -8,
+                vac_delta: 7,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for slot in &mut refs[..3] {
+            slot.p.frame_hdr = Some(Arc::new(src.clone()));
+        }
+        let mut hdr = FrameHeader {
+            show_immediate: 1,
+            refresh_frame_flags: 2,
+            n_ref_frames: 1,
+            refidx: [1, 0, 2, 0, 0, 0, 0],
+            quant: FhQuant::default(),
+            ..src
+        };
+        let mut bit = GetBits::new(&[0x80]);
+        parse_bru(&mut hdr, &seq, &refs, &mut bit).unwrap();
+        assert_eq!(bit.pos(), 1);
+        assert_eq!(hdr.bru.unwrap().reference, 0);
+        assert_eq!(
+            (hdr.quant.yac, hdr.quant.uac_delta, hdr.quant.vac_delta),
+            (171, -8, 7)
+        );
+        hdr.n_ref_frames = 3;
+        // Out of range and missing refresh, respectively.
+        for byte in [0xe0, 0x60] {
+            assert!(parse_bru(&mut hdr, &seq, &refs, &mut GetBits::new(&[byte])).is_err());
+        }
+        refs[2].p.frame_hdr = refs[1].p.frame_hdr.clone();
+        assert!(parse_bru(&mut hdr, &seq, &refs, &mut GetBits::new(&[0x20])).is_err());
     }
 
     #[test]
