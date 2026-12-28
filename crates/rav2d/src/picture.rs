@@ -60,9 +60,9 @@ impl PictureData {
 /// * For `p.bpc > 8` the plane pointers and byte strides are 2-byte aligned, so
 ///   rows can be viewed as `u16` samples.
 ///
-/// The decoder additionally requires the extra row/column padding documented on
-/// [`DefaultPicAllocator::alloc_picture`]; a custom allocator that under-pads
-/// will be caught by the decoder's own bounds checks rather than by these
+/// The decoder also needs padded rows and columns. The default allocator
+/// rounds the luma width and height up to multiples of 128 before applying
+/// chroma subsampling. The decoder checks padding separately from these
 /// accessors.
 pub unsafe trait PicAllocator: Send + Sync {
     fn alloc_picture(&self, p: &PictureParameters) -> Option<PictureAllocation>;
