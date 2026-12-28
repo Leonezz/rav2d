@@ -1399,7 +1399,7 @@ pub fn put_8tap_scaled<BD: BitDepth>(
     w: usize,
     h: usize,
     mx: i32,
-    mut my: i32,
+    my: i32,
     dx: i32,
     dy: i32,
     filter_type: i32,
@@ -1428,6 +1428,43 @@ pub fn put_8tap_scaled<BD: BitDepth>(
         }
         return;
     }
+    put_8tap_scaled_unit(
+        bd,
+        dst,
+        dst_stride,
+        src,
+        src_off,
+        src_stride,
+        w,
+        h,
+        mx,
+        my,
+        dx,
+        dy,
+        filter_type,
+        [w, h],
+    );
+}
+
+// A single output query uses the original MC unit's filter widths. Keep
+// the ring, rounding and phase selection identical to full-block decoding.
+#[inline(always)]
+pub(crate) fn put_8tap_scaled_unit<BD: BitDepth>(
+    bd: BD,
+    dst: &mut [BD::Pixel],
+    dst_stride: usize,
+    src: &[BD::Pixel],
+    src_off: usize,
+    src_stride: isize,
+    w: usize,
+    h: usize,
+    mx: i32,
+    mut my: i32,
+    dx: i32,
+    dy: i32,
+    filter_type: i32,
+    [filter_w, filter_h]: [usize; 2],
+) {
     let (phase_shift, bits) = scaled_filter_precision(filter_type);
     let intermediate_bits: i32 = intermediate_bits(bd);
     let intermediate_rnd: i32 = 1 << (intermediate_bits - 1);
@@ -1444,7 +1481,7 @@ pub fn put_8tap_scaled<BD: BitDepth>(
 
     for _y in 0..h {
         let src_y = my >> 10;
-        let fv = get_v_filter((my & 0x3ff) >> phase_shift, filter_type, h);
+        let fv = get_v_filter((my & 0x3ff) >> phase_shift, filter_type, filter_h);
 
         while in_y < src_y {
             let old = order[0];
@@ -1457,7 +1494,7 @@ pub fn put_8tap_scaled<BD: BitDepth>(
             let mut ioff = 0usize;
             let row = order[7];
             for x in 0..w {
-                let fh = get_h_filter(imx >> phase_shift, filter_type, w);
+                let fh = get_h_filter(imx >> phase_shift, filter_type, filter_w);
                 mid[row][x] = if let Some(ref f) = fh {
                     let c = src_p + ioff;
                     let sh = bits - intermediate_bits;

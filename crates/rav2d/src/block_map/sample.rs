@@ -1,7 +1,7 @@
-//! Per-sample evidence for the unscaled translation branch (§§7.13.3.16–18).
+//! Per-sample evidence for translational prediction (§§7.13.3.16–18).
 
-use super::{Block, FilterMode};
-use crate::decode::{CWP_EQUAL, CWP_WEIGHTING_FACTOR, emulated_axis};
+use super::{Block, BlockMap, FilterMode};
+use crate::decode::{self, CWP_EQUAL, CWP_WEIGHTING_FACTOR, emulated_axis};
 use crate::mc;
 use crate::pixel::{BitDepth, BitDepth8, BitDepth16, Pixel};
 
@@ -34,6 +34,21 @@ pub enum CompoundBlend {
     },
 }
 
+/// Scaled translation (§7.13.3.17). Sizes of pictures are unpadded luma
+/// dimensions. The MC unit and its reference grid use the selected plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScaledGrid {
+    pub current_size: [u32; 2],
+    pub reference_size: [u32; 2],
+    pub block_origin: [u32; 2],
+    pub block_size: [u32; 2],
+    /// Signed reference position of the block origin, including the
+    /// phase rounding bias, in 1/1024 of a reference plane sample.
+    pub start_1024: [i32; 2],
+    /// Advance per output sample in the same units.
+    pub step_1024: [u16; 2],
+}
+
 /// Self-contained input geometry. This does not retain a picture or block map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplePlan {
@@ -44,6 +59,7 @@ pub struct SamplePlan {
     origin: [i32; 2],
     phase: [u8; 2],
     extent: [usize; 2],
+    scaled: Option<ScaledGrid>,
     filter: Option<FilterMode>,
     taps: [Option<[i8; 8]>; 2],
 }
@@ -53,15 +69,61 @@ impl SamplePlan {
     pub const MAX_FRACTIONAL_LUMA_SIDE: u32 = 64;
 
     pub(super) fn new(
+        map: &BlockMap,
         block: &Block,
-        bit_depth: u8,
-        origin: [i32; 2],
-        phase: [u8; 2],
-        extent: [usize; 2],
-        [w, h]: [u32; 2],
+        point: [u32; 2],
+        sub: [i32; 2],
         leg: Option<u8>,
     ) -> Option<Self> {
-        let filter = if phase == [0, 0] {
+        let reference = block.references[usize::from(leg.unwrap_or(0))]?;
+        let mv = reference.translation?;
+        let delta = [mv.dx_8, mv.dy_8];
+        let [w, h] = [block.width >> sub[0], block.height >> sub[1]];
+        let mut origin = [0; 2];
+        let mut phase = [0; 2];
+        let mut extent = [0; 2];
+        let scaled = if reference.scaled {
+            if leg.is_some() || block.width.max(block.height) > Self::MAX_FRACTIONAL_LUMA_SIDE {
+                return None;
+            }
+            let mut grid = ScaledGrid {
+                current_size: [map.coded_width, map.coded_height],
+                reference_size: map.storage.scaled_sizes[reference.ref_idx as usize],
+                block_origin: [block.x >> sub[0], block.y >> sub[1]],
+                block_size: [w, h],
+                start_1024: [0; 2],
+                step_1024: [0; 2],
+            };
+            for i in 0..2 {
+                let current = i32::try_from(grid.current_size[i]).ok()?;
+                let size = i32::try_from(grid.reference_size[i]).ok()?;
+                let offset = point[i].checked_sub(grid.block_origin[i])?;
+                if current == 0 || size == 0 || offset >= grid.block_size[i] {
+                    return None;
+                }
+                let svc = decode::scaled_motion(size, current);
+                grid.start_1024[i] =
+                    decode::scaled_start(grid.block_origin[i] as i32, delta[i], sub[i], svc.scale);
+                grid.step_1024[i] = u16::try_from(svc.step).ok()?;
+                let q = grid.start_1024[i].checked_add(svc.step * offset as i32)?;
+                origin[i] = q >> 10;
+                phase[i] = ((q >> 6) & 15) as u8;
+                extent[i] = decode::ref_axis_extent(size, sub[i]) as usize;
+            }
+            Some(grid)
+        } else {
+            // The index spans exactly fc.bw * fc.bh, including padding.
+            let width = map.storage.stride;
+            let height = map.storage.cells.len() / width;
+            for i in 0..2 {
+                let (start, frac) = decode::unscaled_axis(point[i] as i32, delta[i], sub[i]);
+                origin[i] = start;
+                phase[i] = frac as u8;
+                extent[i] = (4 * [width, height][i]) >> sub[i];
+            }
+            None
+        };
+        let filter = if scaled.is_none() && phase == [0, 0] {
             None
         } else {
             // A larger leaf is reconstructed in smaller MC units. Do not
@@ -92,7 +154,8 @@ impl SamplePlan {
             CompoundBlend::EqualAverage
         };
         Some(Self {
-            bit_depth,
+            bit_depth: map.sampling.bit_depth,
+            scaled,
             leg,
             first_blend,
             origin,
@@ -103,10 +166,16 @@ impl SamplePlan {
         })
     }
 
-    /// Actual per-leaf selection. None for an integer copy, never Switchable.
+    /// Actual per-leaf selection. None for an unscaled integer copy, never
+    /// Switchable. Scaled kernels also run at zero phase.
     /// The returned tap weights reflect any narrow-block substitution.
     pub fn filter(&self) -> Option<FilterMode> {
         self.filter
+    }
+
+    /// Present for a scaled single-reference prediction, even at phase zero.
+    pub fn scaled_grid(&self) -> Option<ScaledGrid> {
+        self.scaled
     }
 
     /// Reference order (0 or 1) and effective blend, None for a single prediction.
@@ -167,11 +236,17 @@ impl SamplePlan {
     fn axis(&self, i: usize) -> Axis {
         if let Some(f) = self.taps[i] {
             Axis::Eight(f)
-        } else if self.phase[i] != 0 {
+        } else if self.phase[i] != 0
+            || self.scaled.is_some() && self.filter == Some(FilterMode::Bilinear)
+        {
             // Apply the decoder's bilinear primitive to two impulses,
             // normalizing its 4-bit coefficients to the 8-tap scale.
             let m = i32::from(self.phase[i]);
             Axis::Two([mc::bilin(4, 0, m) as i8, mc::bilin(0, 4, m) as i8])
+        } else if self.scaled.is_some() && i == 1 {
+            // The scaled ring always fills eight rows, even when the
+            // output selects only row 3. Horizontal phase zero reads one.
+            Axis::Eight([0, 0, 0, 64, 0, 0, 0, 0])
         } else {
             Axis::One
         }
@@ -241,6 +316,47 @@ impl SamplePlan {
     ) -> Option<u16> {
         let (src, off, stride) = self.load(bd, read)?;
         let mut dst = [BD::Pixel::default()];
+        if let Some(grid) = self.scaled {
+            // Only the upper four fractional bits select a kernel. One
+            // output starts at its own integer anchor in the input window.
+            let [mx, my] = self.phase.map(|v| i32::from(v) << 6);
+            let [dx, dy] = grid.step_1024.map(i32::from);
+            let mode = self.filter?;
+            if mode == FilterMode::Bilinear {
+                mc::put_bilin_scaled(
+                    bd,
+                    &mut dst,
+                    1,
+                    &src,
+                    off,
+                    stride as isize,
+                    1,
+                    1,
+                    mx,
+                    my,
+                    dx,
+                    dy,
+                );
+            } else {
+                mc::put_8tap_scaled_unit(
+                    bd,
+                    &mut dst,
+                    1,
+                    &src,
+                    off,
+                    stride as isize,
+                    1,
+                    1,
+                    mx,
+                    my,
+                    dx,
+                    dy,
+                    mode as i32,
+                    grid.block_size.map(|v| v as usize),
+                );
+            }
+            return Some(dst[0].as_u16());
+        }
         match self.filter {
             None => return Some(src[0].as_u16()),
             Some(FilterMode::Bilinear) => {
@@ -408,6 +524,40 @@ fn signed_cwp_extrapolates_before_clipping() {
 }
 
 #[test]
+fn scaled_bilinear_loads_the_full_window_including_zero_phase() {
+    for (phase, expected) in [([0, 0], 100), ([0, 12], 700), ([4, 0], 125), ([4, 12], 725)] {
+        let plan = SamplePlan {
+            bit_depth: 10,
+            scaled: Some(ScaledGrid {
+                current_size: [64, 56],
+                reference_size: [43, 37],
+                block_origin: [0; 2],
+                block_size: [16; 2],
+                start_1024: phase.map(|p| i32::from(p) << 6),
+                step_1024: [688, 677],
+            }),
+            leg: None,
+            first_blend: CompoundBlend::EqualAverage,
+            origin: [0, 0],
+            phase,
+            extent: [48, 40],
+            filter: Some(FilterMode::Bilinear),
+            taps: [None; 2],
+        };
+        let mut reads = 0;
+        let sample = plan.predict(|tap| {
+            let (x, y) = tap.at;
+            assert_eq!(tap.weights[0] == 0, phase[0] == 0 && x == 1);
+            assert_eq!(tap.weights[1] == 0, phase[1] == 0 && y == 1);
+            reads += 1;
+            Some((100 + 100 * x + 800 * y) as u16)
+        });
+        assert_eq!(sample, Some(expected));
+        assert_eq!(reads, 4);
+    }
+}
+
+#[test]
 fn bilinear_reads_only_two_positions_per_fractional_axis() {
     for (phase, weights, expected) in [
         ([4, 0], &[[48, 64], [16, 64]][..], 200),
@@ -416,6 +566,7 @@ fn bilinear_reads_only_two_positions_per_fractional_axis() {
     ] {
         let plan = SamplePlan {
             bit_depth: 10,
+            scaled: None,
             leg: None,
             first_blend: CompoundBlend::EqualAverage,
             origin: [0, 0],

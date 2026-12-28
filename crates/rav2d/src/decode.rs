@@ -4561,13 +4561,8 @@ fn reconstruct_and_store(
             fc.refp[i].frame_hdr = rp.frame_hdr.clone();
             ref_coded_width[i] = p.frame_hdr.as_ref().map(|h| h.width).unwrap_or(p.p.w);
             if frame_hdr.width != p.p.w || frame_hdr.height != p.p.h {
-                let scale_fac = |ref_sz: i32, this_sz: i32| -> i32 {
-                    (((ref_sz << 14) + (this_sz >> 1)) / this_sz) as i32
-                };
-                fc.svc[i][0].scale = scale_fac(p.p.w, frame_hdr.width);
-                fc.svc[i][1].scale = scale_fac(p.p.h, frame_hdr.height);
-                fc.svc[i][0].step = (fc.svc[i][0].scale + 8) >> 4;
-                fc.svc[i][1].step = (fc.svc[i][1].scale + 8) >> 4;
+                fc.svc[i][0] = scaled_motion(p.p.w, frame_hdr.width);
+                fc.svc[i][1] = scaled_motion(p.p.h, frame_hdr.height);
             } else {
                 fc.svc[i][0].scale = 0;
                 fc.svc[i][1].scale = 0;
@@ -10073,10 +10068,25 @@ enum ScaledDst<'a, P> {
     Prep(&'a mut [i16], usize),
 }
 
+/// AV2 §7.13.3.17. The ratio is based on unpadded luma sizes, even on chroma.
+pub(crate) fn scaled_motion(reference: i32, current: i32) -> ScalableMotionParams {
+    let scale = ((reference << 14) + (current >> 1)) / current;
+    ScalableMotionParams {
+        scale,
+        step: (scale + 8) >> 4,
+    }
+}
+
 /// AV2 §7.13.3.17, Q4 position to Q10, including the filter rounding bias.
 fn scaled_position(val: i32, scale: i32) -> i32 {
     let tmp = val as i64 * scale as i64 + (scale as i64 - 0x4000) * 8;
     apply_sign64((tmp.abs() + 128) >> 8, tmp) + 32
+}
+
+/// Scale once at the MC unit's plane origin. Interior samples advance by
+/// the rounded step, so rescaling each sample independently would drift.
+pub(crate) fn scaled_start(origin: i32, mv: i32, sub: i32, scale: i32) -> i32 {
+    scaled_position((origin << 4) + (mv << (1 - sub)), scale)
 }
 
 /// Scaled-reference motion compensation for one plane. Port of the
@@ -10120,10 +10130,8 @@ fn inter_mc_plane_scaled<BD: crate::pixel::BitDepth>(
         None => return,
     };
 
-    let orig_pos_x = (bx * h_mul << 4) + mvx * (1 << (plss_hor == 0) as i32);
-    let orig_pos_y = (by * v_mul << 4) + mvy * (1 << (plss_ver == 0) as i32);
-    let pos_x = scaled_position(orig_pos_x, svc[0].scale);
-    let pos_y = scaled_position(orig_pos_y, svc[1].scale);
+    let pos_x = scaled_start(bx * h_mul, mvx, plss_hor, svc[0].scale);
+    let pos_y = scaled_start(by * v_mul, mvy, plss_ver, svc[1].scale);
     let step_x = svc[0].step;
     let step_y = svc[1].step;
 
@@ -10375,9 +10383,13 @@ fn ref_plane_rows(pic: &crate::picture::Picture, pl: usize) -> usize {
 /// The scale itself uses the unrounded coded dimensions.
 fn ref_plane_extent(pic: &crate::picture::Picture, ss_hor: i32, ss_ver: i32) -> (i32, i32) {
     (
-        ((pic.p.w + 7) & !7) >> ss_hor,
-        ((pic.p.h + 7) & !7) >> ss_ver,
+        ref_axis_extent(pic.p.w, ss_hor),
+        ref_axis_extent(pic.p.h, ss_ver),
     )
+}
+
+pub(crate) fn ref_axis_extent(size: i32, sub: i32) -> i32 {
+    ((size + 7) & !7) >> sub
 }
 
 /// 8x8 affine kernel for unscaled references. Smaller blocks, scaled

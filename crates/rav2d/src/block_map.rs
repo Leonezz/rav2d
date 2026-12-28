@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 mod sample;
 pub use crate::headers::FilterMode;
-pub use sample::{CompoundBlend, PreparedSample, SamplePlan, SampleTap};
+pub use sample::{CompoundBlend, PreparedSample, SamplePlan, SampleTap, ScaledGrid};
 
 /// A native block motion vector in eighths of a luma sample. A scaled
 /// reference additionally requires coordinate scaling during prediction.
@@ -111,6 +111,8 @@ struct Storage {
     stride: usize,
     cells: Vec<u32>,
     blocks: Vec<Block>,
+    // Unpadded luma sizes for scaled references. Charged once in FIXED_BYTES.
+    scaled_sizes: [[u32; 2]; REFS_PER_FRAME],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -176,14 +178,15 @@ impl BlockMap {
         Some((address, self.blocks().get((address & INDEX_MASK) as usize)?))
     }
 
-    /// Return the owning luma leaf and a single, unscaled, unweighted translation
+    /// Return the owning luma leaf and a single, unweighted translation
     /// plan without residuals, loop filtering or output grain.
     /// Inputs and returned coordinates use coded plane samples (0 = Y,
     /// 1 = Cb, 2 = Cr). The leaf's MV is still in eighths of a luma sample.
     /// Requires an 8- or 10-bit reconstruction. A chroma block shared across
     /// different luma leaves has no single owner and is not reported.
-    /// Fractional interpolation is limited to unsplit MC units (up to
-    /// 64x64 luma samples).
+    /// Fractional or scaled translation requires one unsplit MC unit
+    /// (up to 64x64 luma samples). For a scaled reference use
+    /// [SamplePlan::scaled_grid] even when both phases are zero.
     pub fn sample_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, SamplePlan)> {
         let (block, plan, false) = self.input_at(plane, x, y, None)? else {
             return None;
@@ -234,21 +237,7 @@ impl BlockMap {
         if (address & plain != 0) == masked || leg.is_some() != block.references[1].is_some() {
             return None;
         }
-        let mv = block.references[usize::from(leg.unwrap_or(0))]?.translation?;
-        let (dx, mx) = crate::decode::unscaled_axis(x as i32, mv.dx_8, sx);
-        let (dy, my) = crate::decode::unscaled_axis(y as i32, mv.dy_8, sy);
-        // The index spans exactly fc.bw * fc.bh, including padding.
-        let width = self.storage.stride;
-        let height = self.storage.cells.len() / width;
-        let plan = SamplePlan::new(
-            block,
-            s.bit_depth,
-            [dx, dy],
-            [mx as u8, my as u8],
-            [(4 * width) >> sx, (4 * height) >> sy],
-            [block.width >> sx, block.height >> sy],
-            leg,
-        )?;
+        let plan = SamplePlan::new(self, block, [x, y], [sx, sy], leg)?;
         Some((block, plan, masked))
     }
 
@@ -272,7 +261,6 @@ struct Builder {
     storage: Storage,
     max_blocks: usize,
     global_warp: [u8; REFS_PER_FRAME],
-    scaled: [bool; REFS_PER_FRAME],
     sampling: Sampling,
     translation: u32,
 }
@@ -390,6 +378,17 @@ impl Builder {
         }
         cells.resize(count, EMPTY);
         let header = &fc.frame_hdr;
+        let mut scaled_sizes = [[0; 2]; REFS_PER_FRAME];
+        for (i, size) in scaled_sizes
+            .iter_mut()
+            .enumerate()
+            .take(header.n_ref_frames as usize)
+        {
+            if fc.svc[i].iter().any(|axis| axis.scale != 0) {
+                let pic = fc.refp[i].pic.as_ref().ok_or(Inconsistent)?;
+                *size = [pic.p.w as u32, pic.p.h as u32];
+            }
+        }
         // §§7.17–7.21. Chroma deblocking, CCSO and restoration are selected
         // per plane. A luma translation says nothing about chroma BAWP.
         let restore = crate::decode::compute_restore_planes(header);
@@ -408,10 +407,10 @@ impl Builder {
                 stride,
                 cells,
                 blocks: Vec::new(),
+                scaled_sizes,
             },
             max_blocks,
             global_warp: fc.gmv_warp_allowed,
-            scaled: std::array::from_fn(|i| fc.svc[i].iter().any(|axis| axis.scale != 0)),
             sampling: Sampling {
                 bit_depth: fc.cur_pic.p.bpc as u8,
                 ss_hor: fc.ss_hor as u8,
@@ -431,6 +430,7 @@ impl Builder {
             stride,
             cells,
             blocks,
+            ..
         } = &mut self.storage;
         let col = block.x as usize / 4;
         let row = block.y as usize / 4;
@@ -455,15 +455,15 @@ impl Builder {
         let translation = std::mem::take(&mut self.translation);
         let eligible = block.skip_txfm
             && block.prediction == Prediction::Inter
-            && matches!(
-                block.references,
-                [
+            && match block.references {
+                [Some(BlockReference { scaled: false, .. }), None] => true,
+                [Some(_), None]
+                | [
                     Some(BlockReference { scaled: false, .. }),
-                    None | Some(BlockReference { scaled: false, .. })
-                ]
-            )
-            && (block.references[1].is_none()
-                || block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE);
+                    Some(BlockReference { scaled: false, .. }),
+                ] => block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE,
+                _ => false,
+            };
         let address = index as u32 | if eligible { translation } else { 0 };
         if address == EMPTY {
             return Err(Inconsistent);
@@ -538,7 +538,7 @@ impl Block {
             self.references[i] = Some(BlockReference {
                 ref_idx,
                 slot,
-                scaled: builder.scaled[ref_idx as usize],
+                scaled: builder.storage.scaled_sizes[ref_idx as usize] != [0; 2],
                 translation: None,
             });
         }

@@ -288,11 +288,93 @@ fn scaled_reference_keeps_the_native_motion_vector() {
     assert_eq!(resized.coded_width, 64);
     let reference = resized.at(0, 0).unwrap().references[0].unwrap();
     assert!(reference.scaled);
+    // Scaling alone is supported. This leaf also has a coded residual.
+    assert!(!resized.at(0, 0).unwrap().skip_txfm);
     assert_eq!(resized.sample_at(0, 0, 0), None);
     assert_eq!(resized.sample_at(1, 0, 0), None);
     assert_eq!(
         reference.translation,
         Some(Translation { dx_8: 0, dy_8: 0 })
+    );
+}
+
+#[test]
+fn scaled_grid_uses_the_original_block_start_and_the_padded_reference() {
+    // AVM 1.0.0. Two 64x56 I420 frames, 10-bit little endian. For plane
+    // p = 0..2, frame f = 0..1 and plane coordinates (j,i), use
+    // x = max(0,j-f), y = min(plane_height-1,i+f), Euclidean remainder,
+    // 4*(153 - abs((5*x+4*y+13*p)%80-40) - abs((3*x-7*y+11*p)%40-20)).
+    // avmenc --obu --passes=1 --threads=1 --limit=2 --cpu-used=5
+    // --lag-in-frames=0 --kf-max-dist=99 --test-decode=fatal --i420
+    // --profile=0 --width=64 --height=56 --input-chroma-subsampling-x=1
+    // --input-chroma-subsampling-y=1 --bit-depth=10 --input-bit-depth=10
+    // --end-usage=q --qp=152 --resize-mode=1 --resize-kf-denominator=12
+    // --resize-denominator=8 and --enable-<tool>=0 for warped-motion,
+    // warp-extend, warp-delta, warp-causal, six-param-warp-delta, opfl-refine,
+    // refinemv, tip, bawp, global-motion, deblocking, cdef, gdf, ccso, restoration.
+    // avmdec --rawvideo --skip-film-grain --output-bit-depth=10, SHA-256
+    // 9015c35361db4f918911b61b5135443ba963d7abef49ca243ae743d019da1cc8.
+    let data = include_bytes!("data/scaled-grid-10.obu");
+    let mut d = decoder(data, 1, true);
+    let source = d.get_picture_with_blocks(LIMIT).unwrap().0;
+    let (output, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    let map = map.unwrap();
+    assert!(map.retained_bytes() <= LIMIT);
+    let mut threaded = decoder(data, 4, true);
+    next(&mut threaded);
+    assert_eq!(next(&mut threaded), map);
+    for (plane, x, y, start, phase, count, expected) in [
+        (0, 0, 0, [-996, 535], [0, 8], 8, 418),
+        (0, 16, 2, [10184, 704], [15, 0], 64, 472),
+        (0, 28, 2, [10184, 704], [0, 0], 8, 490),
+        (0, 32, 20, [20848, 704], [5, 14], 64, 447),
+        (1, 0, 0, [-566, 197], [7, 3], 64, 470),
+        (2, 0, 0, [-566, 197], [7, 3], 64, 561),
+    ] {
+        let (block, plan) = map.sample_at(plane, x, y).unwrap();
+        assert!(block.references[0].unwrap().scaled);
+        assert_eq!(plan.compound_input(), None);
+        assert!(map.compound_at(plane, x, y).is_none());
+        let grid = plan.scaled_grid().unwrap();
+        assert_eq!(grid.reference_size, [43, 37]);
+        assert_eq!(grid.current_size, [64, 56]);
+        assert_eq!(grid.start_1024, start);
+        assert_eq!(grid.step_1024, [688, 677]);
+        assert_eq!(plan.phase(), phase);
+        assert_eq!(plan.tap_count(), count);
+        assert_eq!(
+            plan.reference_extent(),
+            if plane == 0 { [48, 40] } else { [24, 20] }
+        );
+        let mut taps = Vec::new();
+        let actual = plan.predict(|tap| {
+            taps.push(tap);
+            source
+                .plane_row_u16(plane, tap.at.1 as usize)?
+                .get(tap.at.0 as usize)
+                .copied()
+        });
+        assert_eq!(actual, Some(expected));
+        assert_eq!(
+            output.plane_row_u16(plane, y as usize).unwrap()[x as usize],
+            expected
+        );
+        assert_eq!(taps.len(), count);
+        if phase == [0, 0] {
+            assert_eq!(taps[0].extended_from, Some((18, -1)));
+            assert_eq!(taps[3].weights, [64, 64]);
+            assert_eq!(taps.iter().filter(|t| t.weights.contains(&0)).count(), 7);
+        }
+    }
+    // Some reads address the padded grid beyond the 43x37 available
+    // samples. A caller providing only the visible plane must fail closed.
+    let (_, edge) = map.sample_at(0, 63, 55).unwrap();
+    assert_eq!(
+        edge.predict(|tap| source
+            .plane_row_u16(0, tap.at.1 as usize)?
+            .get(tap.at.0 as usize)
+            .copied()),
+        None
     );
 }
 
