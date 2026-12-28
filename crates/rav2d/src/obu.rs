@@ -1000,7 +1000,6 @@ fn parse_bru(
         hdr.gmv.m.fill(crate::tables::DEFAULT_WM_PARAMS);
         hdr.sb128 = seq.sb128;
         hdr.disable_cdf_update = 1;
-        select_primary_refs(hdr, refs);
     }
     Ok(())
 }
@@ -1229,6 +1228,9 @@ pub fn parse_frame_hdr(
         {
             check_bru_order(seqhdr, refs, hdr.display_order_hint, view)?;
             parse_bru(&mut hdr, seqhdr, refs, gb)?;
+            if hdr.bru_inactive() {
+                select_primary_refs(&mut hdr, refs, view);
+            }
         }
     }
 
@@ -1349,7 +1351,7 @@ pub fn parse_frame_hdr(
             }
 
             hdr.disable_cdf_update = 1;
-            select_primary_refs(&mut hdr, refs);
+            select_primary_refs(&mut hdr, refs, view);
             tip_output_frame = true;
         }
     }
@@ -1443,7 +1445,7 @@ pub fn parse_frame_hdr(
         hdr.quant = parse_quantization(gb, seqhdr, false);
         hdr.secondary_ref_frame = PRIMARY_REF_NONE;
         if hdr.is_inter_or_switch() {
-            select_primary_refs(&mut hdr, refs);
+            select_primary_refs(&mut hdr, refs, view);
         }
 
         // segmentation
@@ -2744,8 +2746,12 @@ fn find_motion_field_refs(
     Ok(())
 }
 
-fn select_primary_refs(hdr: &mut FrameHeader, refs: &[RefState; crate::headers::NUM_REF_FRAMES]) {
-    let [primary, secondary] = derive_pri_sec_ref(hdr, refs).map(|v| v as u8);
+fn select_primary_refs(
+    hdr: &mut FrameHeader,
+    refs: &[RefState; NUM_REF_FRAMES],
+    view: Option<OrderHintContext>,
+) {
+    let [primary, secondary] = derive_pri_sec_ref(hdr, refs, view);
     if hdr.primary_ref_signaled == 0 {
         hdr.primary_ref_frame = primary;
     }
@@ -2759,56 +2765,78 @@ fn select_primary_refs(hdr: &mut FrameHeader, refs: &[RefState; crate::headers::
     };
 }
 
-pub fn derive_pri_sec_ref(
-    hdr: &FrameHeader,
-    refs: &[RefState; crate::headers::NUM_REF_FRAMES],
-) -> [i32; 2] {
-    let mut result = [PRIMARY_REF_NONE as i32, PRIMARY_REF_NONE as i32];
-    let mut best_qdiff = [0i32; 2];
-    let mut best_pocdiff = [0i32; 2];
-    let mut best_poc = [0i32; 2];
-    let mut best = 0usize;
-    let qidx = hdr.quant.yac as i32;
-    let poc = hdr.display_order_hint;
+/// §7.7 first_slot_with_ref uses reconstruction identity. Two
+/// independent layers can have the same order and identical headers.
+fn first_slot_with_ref(
+    refs: &[RefState; NUM_REF_FRAMES],
+    index: usize,
+    view: Option<OrderHintContext>,
+) -> Option<&FrameHeader> {
+    let source = refs.get(index)?.p.frame_hdr.as_ref()?;
+    let valid = |i: usize| {
+        !source.invalidated_alias(i) && view.is_none_or(|v| v.valid_slots & (1 << i) != 0)
+    };
+    if !valid(index)
+        || refs[..index].iter().enumerate().any(|(i, earlier)| {
+            valid(i)
+                && earlier
+                    .p
+                    .frame_hdr
+                    .as_ref()
+                    .is_some_and(|h| Arc::ptr_eq(h, source))
+        })
+    {
+        return None;
+    }
+    Some(source.as_ref())
+}
 
-    for i in 0..hdr.n_ref_frames as usize {
-        let refhdr = match ref_slot(refs, hdr.refidx[i] as i32)
-            .ok()
-            .and_then(|r| r.p.frame_hdr.as_ref())
-        {
-            Some(fh) => fh,
-            None => continue,
+/// §5.18.2: rank by absolute qindex difference, then distance
+/// adjusted by the reference area, then the later display order.
+/// Keep original list order on a tie and return list indices, not slots.
+fn derive_pri_sec_ref(
+    hdr: &FrameHeader,
+    refs: &[RefState; NUM_REF_FRAMES],
+    view: Option<OrderHintContext>,
+) -> [u8; 2] {
+    let mut result = [PRIMARY_REF_NONE; 2];
+    if hdr.frame_type == FrameType::Switch || hdr.restricted_prediction_switch {
+        return result;
+    }
+    let mut ranks = [(u16::MAX, i32::MAX, std::cmp::Reverse(0)); 2];
+    for (i, &slot) in hdr
+        .refidx
+        .iter()
+        .take(usize::from(hdr.n_ref_frames))
+        .enumerate()
+    {
+        let Some(source) = first_slot_with_ref(refs, slot as usize, view) else {
+            continue;
         };
-        if refhdr.is_key_or_intra() {
+        if source.frame_type != FrameType::Inter
+            || source.display_order_hint == crate::env::RESTRICTED_OH
+        {
             continue;
         }
-        let ref_qidx = refhdr.quant.yac as i32;
-        let qdiff = (ref_qidx - qidx).abs();
-        let ref_poc = hdr.reference_order(refhdr);
-        let pocdiff = get_poc_diff(poc, ref_poc).abs();
-        for n in 0..2usize {
-            let m = if n == 0 { best } else { 1 - best };
-            if result[m] == PRIMARY_REF_NONE as i32
-                || qdiff < best_qdiff[m]
-                || (qdiff == best_qdiff[m]
-                    && (pocdiff < best_pocdiff[m]
-                        || (pocdiff == best_pocdiff[m] && get_poc_diff(best_poc[m], ref_poc) < 0)))
-            {
-                let slot = 1 - best;
-                result[slot] = i as i32;
-                best_pocdiff[slot] = pocdiff;
-                best_qdiff[slot] = qdiff;
-                best_poc[slot] = ref_poc;
-                if n == 0 {
-                    best = 1 - best;
-                }
-                break;
-            }
+        let area = i64::from(source.width) * i64::from(source.height);
+        let Some(log_area) = area.checked_ilog2() else {
+            continue;
+        };
+        let hint = source.display_order_hint;
+        let rank = (
+            source.quant.yac.abs_diff(hdr.quant.yac),
+            get_poc_diff(hdr.display_order_hint, hint).abs() - 2 * log_area as i32,
+            std::cmp::Reverse(hint),
+        );
+        if rank < ranks[0] {
+            ranks[1] = ranks[0];
+            result[1] = result[0];
+            ranks[0] = rank;
+            result[0] = i as u8;
+        } else if rank < ranks[1] {
+            ranks[1] = rank;
+            result[1] = i as u8;
         }
-    }
-
-    if best != 0 {
-        result.swap(0, 1);
     }
     result
 }
@@ -3002,7 +3030,7 @@ pub fn parse_obus(
             if header_only {
                 check_trailing_bits(&mut gb, c.strict_std_compliance || inactive)?;
                 if inactive {
-                    while gb.pos() % 8 != 0 {
+                    while !gb.pos().is_multiple_of(8) {
                         if gb.get_bit() != 0 || gb.has_error() {
                             return Err(Rav2dError::InvalidData);
                         }
@@ -3043,7 +3071,7 @@ pub fn parse_obus(
                     for _ in tg.start..=tg.end {
                         bru.tile_active.push(count == 1 || gb.get_bit() != 0);
                     }
-                    while gb.pos() % 8 != 0 {
+                    while !gb.pos().is_multiple_of(8) {
                         if gb.get_bit() != 0 || gb.has_error() {
                             return Err(Rav2dError::InvalidData);
                         }
@@ -4035,8 +4063,8 @@ mod tests {
             (0, make_ref_hdr(1, FrameType::Key, 320, 240, 50)),
             (1, make_ref_hdr(2, FrameType::Key, 320, 240, 50)),
         ]);
-        let result = derive_pri_sec_ref(&hdr, &refs);
-        assert_eq!(result[0], PRIMARY_REF_NONE as i32);
+        let result = derive_pri_sec_ref(&hdr, &refs, None);
+        assert_eq!(result[0], PRIMARY_REF_NONE);
     }
 
     #[test]
@@ -4056,9 +4084,54 @@ mod tests {
             (1, make_ref_hdr(3, FrameType::Inter, 320, 240, 200)),
             (2, make_ref_hdr(1, FrameType::Inter, 320, 240, 98)),
         ]);
-        let result = derive_pri_sec_ref(&hdr, &refs);
+        let result = derive_pri_sec_ref(&hdr, &refs, None);
         // ref 2 (qidx=98, qdiff=2) is closest in quality, should be primary
         assert_eq!(result[0], 2);
+    }
+
+    #[test]
+    fn implicit_cdf_sources_exclude_aliases_but_keep_distinct_coincident_layers() {
+        let mut hdr = FrameHeader::default();
+        hdr.frame_type = FrameType::Inter;
+        hdr.n_ref_frames = 3;
+        hdr.quant.yac = 100;
+        hdr.refidx[..3].copy_from_slice(&[2, 3, 4]);
+        let mut refs = make_refs_with(&[
+            (0, make_ref_hdr(1, FrameType::Inter, 64, 64, 100)),
+            (3, make_ref_hdr(1, FrameType::Inter, 64, 64, 101)),
+            (4, make_ref_hdr(1, FrameType::Inter, 64, 64, 101)),
+        ]);
+        refs[2].p.frame_hdr = refs[0].p.frame_hdr.clone();
+        assert_eq!(derive_pri_sec_ref(&hdr, &refs, None), [1, 2]);
+        let view = OrderHintContext {
+            valid_slots: 0b11100,
+            temporal_layers: 1,
+            embedded_layers: 1,
+            restricted_switch: false,
+        };
+        assert_eq!(derive_pri_sec_ref(&hdr, &refs, Some(view)), [0, 1]);
+        hdr.primary_ref_signaled = 1;
+        hdr.primary_ref_frame = 0;
+        select_primary_refs(&mut hdr, &refs, None);
+        assert_eq!([hdr.primary_ref_frame, hdr.secondary_ref_frame], [0, 2]);
+    }
+
+    #[test]
+    fn implicit_cdf_order_accounts_for_area_and_breaks_ties_by_display_order() {
+        let mut hdr = FrameHeader::default();
+        hdr.frame_type = FrameType::Inter;
+        hdr.n_ref_frames = 4;
+        hdr.display_order_hint = 10;
+        hdr.refidx[..4].copy_from_slice(&[0, 1, 2, 3]);
+        let refs = make_refs_with(&[
+            (0, make_ref_hdr(9, FrameType::Inter, 64, 64, 100)),
+            (1, make_ref_hdr(6, FrameType::Inter, 128, 128, 100)),
+            (2, make_ref_hdr(14, FrameType::Inter, 128, 128, 100)),
+            (3, make_ref_hdr(10, FrameType::Switch, 128, 128, 0)),
+        ]);
+        assert_eq!(derive_pri_sec_ref(&hdr, &refs, None), [2, 1]);
+        hdr.restricted_prediction_switch = true;
+        assert_eq!(derive_pri_sec_ref(&hdr, &refs, None), [PRIMARY_REF_NONE; 2]);
     }
 
     #[test]
