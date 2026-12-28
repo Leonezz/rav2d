@@ -362,6 +362,14 @@ pub struct CdfThreadContext {
     pub progress: AtomicI32,
 }
 
+/// Original, unaligned frame header retained only while more groups follow.
+/// The first bit of payload is is_first_tile_group, outside the copy.
+pub(crate) struct TileHeader {
+    pub kind: crate::headers::ObuType,
+    pub payload: Vec<u8>,
+    pub bits: u32,
+}
+
 pub struct DecoderContext {
     /// Picture allocator for reconstructed/output frames (dav2d
     /// `Dav2dPicAllocator`). Defaults to the built-in allocator; a custom one
@@ -373,6 +381,7 @@ pub struct DecoderContext {
     pub tile: Vec<TileGroup>,
     pub n_tile_data: i32,
     pub n_tiles: i32,
+    pub(crate) tile_header: Option<TileHeader>,
 
     pub refs: [RefState; crate::headers::NUM_REF_FRAMES],
     pub cdf: Vec<CdfThreadContext>,
@@ -425,6 +434,16 @@ pub struct DecoderContext {
     /// parallelise the disjoint-output display passes (output-frame copy / film
     /// grain). `1` keeps every such pass on the byte-identical sequential path.
     pub n_tc: u32,
+}
+
+impl DecoderContext {
+    pub(crate) fn discard_tile_groups(&mut self) {
+        self.frame_hdr = None;
+        self.tile.clear();
+        self.n_tile_data = 0;
+        self.n_tiles = 0;
+        self.tile_header = None;
+    }
 }
 
 #[derive(Default)]

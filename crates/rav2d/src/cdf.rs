@@ -305,6 +305,7 @@ impl CdfModeContext {
     cdf_acc!(cwp_idx, 3444, 2, 2); // [4][2]
     cdf_acc!(filter, 3452, 4, 4); // [8][4]
     cdf_acc!(seg_pred, 3484, 2, 2); // [3][2]
+    cdf_acc!(bru_mode, 3492, 4);
 }
 
 #[derive(Clone)]
@@ -557,7 +558,9 @@ pub static DEFAULT_CDF: CdfDefaultContext = CdfDefaultContext {
             6656, 24342, 0, 24490, 256, 27912, 256, 29304, 0, 27473, 0, 15874, 7936, 11064, 14336,
             16778, 7936, 20224, 14592, 7130, 15872, 2793, 20, 6400, 0, 30692, 65, 19200, 0, 32749,
             31000, 3840, 0, 15454, 5353, 7936, 0, 1482, 774, 0, 0, 23187, 160, 7936, 0, 32233,
-            31732, 0, 0, 7949, 5046, 7936, 0, 16384, 0, 16384, 0, 16384, 0, 0, 0, 0, 0, 0, 0,
+            31732, 0, 0, 7949, 5046, 7936, 0, 16384, 0, 16384, 0, 16384, 0, 0, 0,
+            // §9.3 Default_Bru_Mode_Cdf in inverse-CDF representation.
+            32768 - 4124, 32768 - 16615, 0, 0,
         ],
     },
     mv: CdfMvContext {
@@ -2362,6 +2365,7 @@ fn visit_mode_nonkf_entries(mut f: impl FnMut(usize, usize)) {
     for j in 0..3 {
         f(3484 + j * 2, 1);
     } // seg_pred
+    f(3492, 2); // bru_mode
 }
 
 fn visit_coef_entries(mut f: impl FnMut(usize, usize)) {

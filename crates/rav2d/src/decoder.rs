@@ -240,6 +240,7 @@ impl Decoder {
             tile: Vec::new(),
             n_tile_data: 0,
             n_tiles: 0,
+            tile_header: None,
             refs: Default::default(),
             cdf: Vec::new(),
             dsp: Arc::new(std::array::from_fn(|_| DSPContext::default())),
@@ -385,6 +386,7 @@ impl Decoder {
                     self.drain_frame_out();
                 }
                 Err(_e) => {
+                    self.ctx.discard_tile_groups();
                     self.input.unref();
                     return Err(Rav2dError::InvalidData);
                 }
@@ -404,6 +406,10 @@ impl Decoder {
                 return Err(Rav2dError::Again);
             }
             self.drain = false;
+            if self.ctx.n_tiles != 0 {
+                self.ctx.discard_tile_groups();
+                return Err(Rav2dError::InvalidData);
+            }
             return Err(Rav2dError::Eof);
         }
 
@@ -453,11 +459,8 @@ impl Decoder {
             r.refpoc = [0; 7];
         }
 
-        self.ctx.frame_hdr = None;
+        self.ctx.discard_tile_groups();
         self.ctx.seq_hdr = None;
-        self.ctx.tile.clear();
-        self.ctx.n_tile_data = 0;
-        self.ctx.n_tiles = 0;
 
         self.flush.store(false, Ordering::Release);
     }

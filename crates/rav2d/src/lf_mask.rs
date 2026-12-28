@@ -4,8 +4,18 @@ pub struct Av2RestorationUnit {
     pub ns_filter: [[i8; 32]; 16],
 }
 
+/// Per-superblock backwards reference update state (Table 6.21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BruMode {
+    Inactive,
+    Support,
+    Active,
+}
+
 #[derive(Clone)]
 pub struct Av2Filter {
+    /// A mode per 64x64 area, replicated over larger superblocks.
+    pub bru: [BruMode; 16],
     pub filter_y: [[[[u16; 4]; 5]; 64]; 2],
     pub filter_uv: [[[[u16; 4]; 5]; 64]; 2],
     pub qidx: [u16; 16],
@@ -22,6 +32,7 @@ pub struct Av2Filter {
 impl Default for Av2Filter {
     fn default() -> Self {
         Self {
+            bru: [BruMode::Active; 16],
             filter_y: [[[[0; 4]; 5]; 64]; 2],
             filter_uv: [[[[0; 4]; 5]; 64]; 2],
             qidx: [0; 16],

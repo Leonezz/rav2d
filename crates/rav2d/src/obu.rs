@@ -922,6 +922,7 @@ fn parse_bru(
     hdr.bru = Some(FhBru {
         reference,
         inactive,
+        tile_active: Vec::new(),
     });
     if inactive {
         hdr.quant = FhQuant {
@@ -934,8 +935,6 @@ fn parse_bru(
         hdr.sb128 = seq.sb128;
         hdr.disable_cdf_update = 1;
         select_primary_refs(hdr, seq, refs);
-    } else {
-        return Err(Rav2dError::InvalidData);
     }
     Ok(())
 }
@@ -2818,6 +2817,9 @@ pub fn parse_obus(
     }
 
     let obu_type = u32_to_obu_type(obu_type_raw);
+    if c.n_tiles != 0 && matches!(obu_type, Some(ObuType::SeqHdr | ObuType::Td)) {
+        return Err(Rav2dError::InvalidData);
+    }
 
     // skip OBUs not belonging to selected operating point
     if obu_type != Some(ObuType::SeqHdr)
@@ -2883,10 +2885,13 @@ pub fn parse_obus(
                     | ObuType::Tip
                     | ObuType::Bridge
             );
+            let payload_start = (gb.pos() / 8) as usize;
             let first_tile = header_only || gb.get_bit() != 0;
-            let has_hdr = first_tile || gb.get_bit() != 0;
-
-            if has_hdr {
+            if first_tile != (c.n_tiles == 0) {
+                return Err(Rav2dError::InvalidData);
+            }
+            let header_start = gb.pos();
+            if first_tile {
                 let mut hdr = parse_frame_hdr(
                     &seqhdr,
                     &c.refs,
@@ -2898,11 +2903,37 @@ pub fn parse_obus(
                 hdr.mlayer_id = mlayer_id as u8;
                 hdr.xlayer_id = xlayer_id as u8;
                 c.frame_hdr = Some(Arc::new(hdr));
+                c.tile.clear();
+                c.n_tile_data = 0;
+            } else {
+                let original = c.tile_header.as_ref().ok_or(Rav2dError::InvalidData)?;
+                let hdr = c.frame_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
+                if original.kind != obu_type
+                    || i32::from(hdr.tlayer_id) != tlayer_id
+                    || i32::from(hdr.mlayer_id) != mlayer_id
+                    || i32::from(hdr.xlayer_id) != xlayer_id
+                {
+                    return Err(Rav2dError::InvalidData);
+                }
+                // §5.19: a repeated header must be an exact bit copy. Do
+                // not parse it again or lose the flags from previous groups.
+                if gb.get_bit() != 0 {
+                    let mut first = GetBits::new(&original.payload);
+                    first.get_bit();
+                    let mut bits = original.bits;
+                    while bits != 0 {
+                        let n = bits.min(32);
+                        if gb.get_bits(n as i32) != first.get_bits(n as i32) || gb.has_error() {
+                            return Err(Rav2dError::InvalidData);
+                        }
+                        bits -= n;
+                    }
+                }
             }
-
-            c.tile.clear();
-            c.n_tile_data = 0;
-            c.n_tiles = 0;
+            if gb.has_error() {
+                return Err(Rav2dError::InvalidData);
+            }
+            let header_end = gb.pos();
 
             let inactive = c.frame_hdr.as_ref().is_some_and(|hdr| hdr.bru_inactive());
             let header_only = header_only || inactive;
@@ -2929,26 +2960,46 @@ pub fn parse_obus(
             }
 
             if !header_only {
-                let fh = c.frame_hdr.as_ref().ok_or(Rav2dError::InvalidData)?.clone();
+                let fh = c
+                    .frame_hdr
+                    .as_mut()
+                    .and_then(Arc::get_mut)
+                    .ok_or(Rav2dError::InvalidData)?;
                 let mut tg = TileGroup {
                     data: Vec::new(),
                     start: 0,
                     end: 0,
                 };
-                parse_tile_hdr(&fh, &mut tg, &mut gb);
+                parse_tile_hdr(fh, &mut tg, &mut gb);
+                let count = i32::from(fh.tiling.t.cols) * i32::from(fh.tiling.t.rows);
+                if tg.start > tg.end || tg.start != c.n_tiles || tg.end >= count {
+                    return Err(Rav2dError::InvalidData);
+                }
+                if let Some(bru) = &mut fh.bru {
+                    // §5.19.2. Flags precede alignment and are present once
+                    // per tile in THIS group, even for a one-tile group.
+                    for _ in tg.start..=tg.end {
+                        bru.tile_active.push(count == 1 || gb.get_bit() != 0);
+                    }
+                    while gb.pos() % 8 != 0 {
+                        if gb.get_bit() != 0 || gb.has_error() {
+                            return Err(Rav2dError::InvalidData);
+                        }
+                    }
+                }
                 gb.bytealign();
                 if gb.has_error() {
                     return Err(Rav2dError::InvalidData);
                 }
                 tg.data = gb.remaining_slice().to_vec();
-
-                if tg.start > tg.end || tg.start != c.n_tiles {
-                    c.tile.clear();
-                    c.n_tile_data = 0;
-                    c.n_tiles = 0;
-                    return Err(Rav2dError::InvalidData);
+                c.n_tiles = tg.end + 1;
+                if first_tile && c.n_tiles < count {
+                    c.tile_header = Some(crate::internal::TileHeader {
+                        kind: obu_type,
+                        payload: body[payload_start..header_end.div_ceil(8) as usize].to_vec(),
+                        bits: header_end - header_start,
+                    });
                 }
-                c.n_tiles += 1 + tg.end - tg.start;
                 c.tile.push(tg);
                 c.n_tile_data += 1;
             }
@@ -3079,8 +3130,7 @@ pub fn parse_obus(
                     }
                     return Err(Rav2dError::InvalidData);
                 }
-                c.frame_hdr = None;
-                c.n_tiles = 0;
+                c.discard_tile_groups();
             }
         }
     }
@@ -3167,7 +3217,7 @@ mod tests {
         let mut bit = GetBits::new(&[0x80]);
         parse_bru(&mut hdr, &seq, &refs, &mut bit).unwrap();
         assert_eq!(bit.pos(), 1);
-        assert_eq!(hdr.bru.unwrap().reference, 0);
+        assert_eq!(hdr.bru.as_ref().unwrap().reference, 0);
         assert_eq!(
             (hdr.quant.yac, hdr.quant.uac_delta, hdr.quant.vac_delta),
             (171, -8, 7)
@@ -4020,6 +4070,7 @@ mod tests {
             tile: Vec::new(),
             n_tile_data: 0,
             n_tiles: 0,
+            tile_header: None,
             refs: std::array::from_fn(|_| RefState::default()),
             cdf: Vec::new(),
             dsp: Arc::new(std::array::from_fn(|_| DSPContext::default())),

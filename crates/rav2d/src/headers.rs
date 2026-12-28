@@ -737,10 +737,13 @@ pub struct FhFilmGrain {
 
 /// Backwards reference update (§5.18.2). The reference is an index into
 /// the current frame's reference list, not a decoded-picture buffer slot.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FhBru {
     pub reference: u8,
     pub inactive: bool,
+    /// Raster order, including the inferred flag for a single tile.
+    /// Empty on a whole-frame inactive update.
+    pub tile_active: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Default)]

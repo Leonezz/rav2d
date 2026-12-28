@@ -1788,7 +1788,11 @@ fn deblock64_cols<BD: BitDepth>(
                 0,
                 0,
             );
-            // filter_plane_cols_y
+            // §7.17 gates the edge by its current SB. Keep the left-side
+            // thresholds above: a following active block can still use them.
+            if col_lflvl.bru[y64idx + (x64 & 3) as usize] != crate::lf_mask::BruMode::Active {
+                continue;
+            }
             let cur_off = y_off + (x64 as usize) * 64;
             let ls = ctx.y_stride;
             for x in 0..w4 as usize {
@@ -1902,6 +1906,9 @@ fn deblock64_cols<BD: BitDepth>(
             ctx.ss_hor,
             ctx.ss_ver,
         );
+        if col_lflvl.bru[y64idx + (x64 & 3) as usize] != crate::lf_mask::BruMode::Active {
+            continue;
+        }
         let cur_off = uv_off + (x64 as usize) * (64 >> ctx.ss_hor) as usize;
         let ls = ctx.uv_stride;
         let mask_idx = ((y64 & 3) >> ctx.ss_ver) as usize;
@@ -2054,6 +2061,9 @@ fn deblock64_rows<BD: BitDepth>(
                 w4,
                 h4,
             );
+            if col_lflvl.bru[y64idx + (x64 & 3) as usize] != crate::lf_mask::BruMode::Active {
+                continue;
+            }
             let cur_off = y_off + (x64 as usize) * 64;
             let ls = ctx.y_stride;
             for y in 0..h4 as usize {
@@ -2179,6 +2189,9 @@ fn deblock64_rows<BD: BitDepth>(
                 uv_w4,
                 uv_h4,
             );
+        }
+        if col_lflvl.bru[y64idx + (x64 & 3) as usize] != crate::lf_mask::BruMode::Active {
+            continue;
         }
         let cur_off = uv_off + (x64 as usize) * (64 >> ctx.ss_hor) as usize;
         let ls = ctx.uv_stride;

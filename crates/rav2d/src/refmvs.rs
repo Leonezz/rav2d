@@ -3173,13 +3173,25 @@ pub fn init_frame(
         if topo_cnt > 1 {
             let mut ref_done = [[0u8; 2]; 7];
             for n in 0..n_refs {
-                if rp_ref[n].is_none() {
+                // §7.9.1: the picture being updated is not a projection source.
+                if rp_ref[n].is_none()
+                    || frm_hdr
+                        .bru
+                        .as_ref()
+                        .is_some_and(|b| usize::from(b.reference) == n)
+                {
                     ref_done[n][0] = 1;
                     ref_done[n][1] = 1;
                 }
             }
 
-            if seq_hdr.tip && frm_hdr.tip.r#ref[0] != frm_hdr.tip.r#ref[1] {
+            if seq_hdr.tip
+                && frm_hdr.tip.r#ref[0] != frm_hdr.tip.r#ref[1]
+                && !frm_hdr
+                    .bru
+                    .as_ref()
+                    .is_some_and(|b| frm_hdr.tip.r#ref.contains(&(b.reference as i8)))
+            {
                 let tip_ref = unsafe { rf.tip.r#ref.r };
                 let o = (rev_topo_order[tip_ref[0] as usize] > rev_topo_order[tip_ref[1] as usize])
                     as usize;

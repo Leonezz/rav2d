@@ -3107,3 +3107,95 @@ fn bit_exact_bru_inactive_and_following_inter() {
         assert_eq!(output.finish(), "3c531ce657a23a6c9e70d68a8653f9c4");
     }
 }
+
+// Same AVM build and options as above with --tile-columns=1. The first
+// three I420 frames have constant Y/U/V 50/78/106 (scaled to depth).
+// Hints 3..5 add 45 + (hint-3)*3 in a 28x20 area, hint 5 also adds 24
+// everywhere. The rectangle starts at (0,0) or (192,192), respectively.
+// The latter stream adds --tile-rows=1 --num-tile-groups=2.
+#[test]
+fn bit_exact_bru_partial_updates() {
+    for (name, size, md5) in [
+        (
+            "bru-tiles-10bit.obu",
+            (320, 128, 10, 1),
+            "ca4f28c1eba7c5da661a0dab25d4a2e2",
+        ),
+        (
+            "bru-groups.obu",
+            (256, 256, 8, 1),
+            "492dd16c79118983e26d470920baa6df",
+        ),
+    ] {
+        for threads in [1, 4] {
+            let frames = rav2d_decode_threads(&data(name), threads, false);
+            assert_eq!(frames.len(), 6);
+            let mut output = Md5::new();
+            for frame in &frames {
+                assert_eq!((frame.w, frame.h, frame.bpc, frame.layout), size);
+                for plane in &frame.planes {
+                    output.update(plane);
+                }
+            }
+            assert_eq!(output.finish(), md5);
+        }
+    }
+}
+
+#[test]
+fn bru_continuations_keep_the_first_header_and_all_activation_bits() {
+    use rav2d::{Data, Decoder, Rav2dError, Settings};
+    let bytes = std::fs::read(data("bru-groups.obu")).unwrap();
+    // First group at 164, second at 181. Replace the two-byte prefix in
+    // the latter with 01, the first group's 59 header bits and 1101101
+    // (range 2..=3 and activity 01), followed by alignment.
+    let mut copy = vec![
+        0x25, 0x1c, 0x7c, 0x0c, 0x9c, 0x9b, 0xc5, 0x00, 0x02, 0x46, 0xd0,
+    ];
+    copy.extend_from_slice(&bytes[185..212]);
+    let start = || {
+        let mut d = Decoder::open(&Settings {
+            n_threads: 1,
+            run_decode: true,
+            apply_grain: false,
+            ..Default::default()
+        })
+        .unwrap();
+        d.send_data(Some(Data::wrap(bytes[..181].to_vec())))
+            .unwrap();
+        for _ in 0..3 {
+            d.get_picture().unwrap();
+        }
+        assert!(matches!(d.get_picture(), Err(Rav2dError::Again)));
+        d
+    };
+    let mut dec = start();
+    dec.send_data(Some(Data::wrap(copy.clone()))).unwrap();
+    let pic = dec.get_picture().unwrap();
+    let hdr = pic.frame_hdr.as_ref().unwrap();
+    assert_eq!(hdr.frame_offset, 3);
+    assert_eq!(
+        hdr.bru.as_ref().unwrap().tile_active,
+        [false, false, false, true]
+    );
+    let expected = rav2d_picture_planes(&pic);
+    for (index, mask) in [(1, 1), (3, 4), (10, 1)] {
+        // Wrong temporal layer, mismatched header, non-zero alignment.
+        let mut bad = copy.clone();
+        bad[index] ^= mask;
+        let mut d = start();
+        d.send_data(Some(Data::wrap(bad))).unwrap();
+        assert!(matches!(d.get_picture(), Err(Rav2dError::InvalidData)));
+        // Nothing from the abandoned frame is pending or in the DPB.
+        d.send_data(Some(Data::wrap(bytes[164..212].to_vec())))
+            .unwrap();
+        let retry = d.get_picture().unwrap();
+        assert_eq!(rav2d_picture_planes(&retry).planes, expected.planes);
+    }
+    let mut d = start();
+    d.send_data(None).unwrap();
+    assert!(matches!(d.get_picture(), Err(Rav2dError::InvalidData)));
+    d.send_data(Some(Data::wrap(bytes[181..212].to_vec())))
+        .unwrap();
+    assert!(matches!(d.get_picture(), Err(Rav2dError::InvalidData)));
+}

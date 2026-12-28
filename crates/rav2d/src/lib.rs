@@ -58,6 +58,7 @@ macro_rules! env_flag {
     }};
 }
 
+pub(crate) mod bru;
 pub(crate) mod ccso;
 pub(crate) mod cdef;
 pub(crate) mod cdf;

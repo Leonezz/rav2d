@@ -1742,6 +1742,7 @@ use crate::headers::{FhRestorationPlane, PixelLayout};
 use crate::lf_mask::{Av2Filter, Av2Restoration};
 
 pub struct LrContext<'a, P: Pixel> {
+    pub use_bru: bool,
     pub restoration_p: &'a [FhRestorationPlane; 3],
     pub gdf_qp_idx: i32,
     pub gdf_scale: i32,
@@ -2146,7 +2147,14 @@ fn lr_sbrow_plane<P: Pixel>(
     let unit_y = unit_start(row_y.min(h - 1), unit_size, h, |v| {
         ctx.tiles.horizontal((v << ss_ver) >> 2)
     }) << ss_ver;
-    let step = unit_size.clamp(32, 64);
+    // §7.20.1 checks the starting SB of each stripe. A 64-sample UV
+    // step can otherwise span two independently activated 64px luma SBs.
+    let max_step = if ctx.use_bru && !ctx.sb128 {
+        64 >> ss_hor
+    } else {
+        64
+    };
+    let step = unit_size.clamp(32, max_step);
     let mut border = [[[P::default(); 6]; 64]; 2];
     let mut bit = 0;
     let mut x = 0;
@@ -2180,6 +2188,15 @@ fn lr_sbrow_plane<P: Pixel>(
         }
         if !ctx.tiles.isolated && first == FirstSbInTileRow::Top {
             edges |= LR_HAVE_BOTTOM_INTEGRATED;
+        }
+        if ctx.use_bru {
+            let (slot, index) = unit_address(x << ss_hor, row_y.min(h - 1) << ss_ver, ctx.sb256w);
+            if ctx.mask[slot].bru[index] != crate::lf_mask::BruMode::Active {
+                // The next unit still needs the unmodified left boundary.
+                bit ^= 1;
+                x = end;
+                continue;
+            }
         }
         let unit_x = unit_start(x, unit_size, w, col_edge) << ss_hor;
         let (slot, index) = unit_address(unit_x, unit_y, ctx.sb256w);
@@ -3139,6 +3156,7 @@ mod tests {
                         true,
                     );
                     let ctx = LrContext {
+                        use_bru: false,
                         restoration_p: &frame.restoration.p,
                         sb128: true,
                         gdf_qp_idx: 0,

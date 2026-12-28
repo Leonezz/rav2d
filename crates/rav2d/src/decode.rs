@@ -12,7 +12,7 @@ use crate::levels::{
     Av2Block, BlockPartition, BlockSize, CFL_PRED, CompInterPredMode, INVALID_MV, InterPredMode,
     MotionMode, Mv, MvXY, N_BS_SIZES, RefPair, TIP_FRAME, TxPartition,
 };
-use crate::lf_mask::Av2RestorationUnit;
+use crate::lf_mask::{Av2RestorationUnit, BruMode};
 use crate::msac::MsacContext;
 use crate::pal::pal_idx_finish;
 use crate::pixel::{BitDepth, Pixel};
@@ -2517,6 +2517,24 @@ pub fn decode_tile_sbrow_entropy<BD: crate::pixel::BitDepth>(
         let a_idx = (tile_row * sb256w + (bx >> 6)) as usize;
         let lf_idx = ((bx >> 6) + sb256y * sb256w) as usize;
 
+        // §5.20.2.1: before restoration symbols, once per superblock.
+        if let Some(bru) = &frame_hdr.bru
+            && pass_bits & Pass::Entropy as u8 != 0
+        {
+            let tile = tile_row * i32::from(frame_hdr.tiling.t.cols) + ts.tiling.col;
+            let mode = if *bru.tile_active.get(tile as usize).ok_or(())? {
+                match msac.decode_symbol_adapt(ts.cdf.m.bru_mode(), 2) {
+                    0 => BruMode::Inactive,
+                    1 => BruMode::Support,
+                    2 => BruMode::Active,
+                    _ => return Err(()),
+                }
+            } else {
+                BruMode::Inactive
+            };
+            lf_mask[lf_idx].set_bru(bx, by, sb_step, mode);
+        }
+
         // Reset is_coded for this superblock (luma + chroma rows).
         for row in recon_scratch.is_coded.iter_mut() {
             row.fill(0);
@@ -3626,6 +3644,15 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
                         by += sb_step;
                     }
                 }
+                // §8.2.4 includes inactive tiles, even if all SB syntax
+                // was inferred and the first bit is the exit marker.
+                if frame_hdr.bru.is_some()
+                    && msacs
+                        .iter()
+                        .any(|s| s.cnt() < -14 || s.check_trailing_bits())
+                {
+                    return Err(());
+                }
                 // Return the MSAC buffers to the tile states.
                 drop(msacs);
                 for (tc, buf) in bufs.into_iter().enumerate() {
@@ -3686,6 +3713,17 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
         run_decode_tile_rows!(crate::pixel::BitDepth8, u8);
     }
 
+    if frame_hdr.bru.is_some() {
+        let w = (bw + sb_step - 1) / sb_step;
+        let h = (bh + sb_step - 1) / sb_step;
+        if !crate::bru::valid_regions(w, h, |x, y| {
+            let (bx, by) = (x * sb_step, y * sb_step);
+            let idx = ((by >> 6) * sb256w + (bx >> 6)) as usize;
+            lf.mask[idx].bru_mode(bx, by)
+        }) {
+            return Err(());
+        }
+    }
     // Restore the (now-populated) temporal MV grid into `rf.rp` so the
     // reference-list update can publish it to c.refs[i].refmvs.
     rf.rp = cur_mvs;
@@ -4096,6 +4134,7 @@ fn filter_sbrow<BD: crate::pixel::BitDepth + crate::internal::LfPixelBufs>(
             None => &crate::tables::PC_WIENER_SUB_CLASSIFY_NS[widx][0],
         };
         let ctx = crate::looprestoration::LrContext {
+            use_bru: frame_hdr.bru.is_some(),
             restoration_p: &frame_hdr.restoration.p,
             gdf_qp_idx: frame_hdr.gdf.qp_idx as i32,
             gdf_scale: frame_hdr.gdf.scale as i32,
@@ -4151,7 +4190,22 @@ fn collect_noskip(
 
 fn collect_ccso(mask: &[crate::lf_mask::Av2Filter], row: usize, sb256w: i32) -> Vec<[[u8; 16]; 3]> {
     (0..sb256w as usize)
-        .map(|i| mask.get(row + i).map(|m| m.ccso).unwrap_or([[0; 16]; 3]))
+        .map(|i| {
+            let Some(m) = mask.get(row + i) else {
+                return [[0; 16]; 3];
+            };
+            // §7.19 gates each SB, including within a larger CCSO unit.
+            // Preserve the actual flags for cross-frame reuse.
+            let mut flags = m.ccso;
+            for (i, mode) in m.bru.iter().enumerate() {
+                if *mode != BruMode::Active {
+                    for plane in &mut flags {
+                        plane[i] = 0;
+                    }
+                }
+            }
+            flags
+        })
         .collect()
 }
 
@@ -5372,8 +5426,17 @@ fn decode_b<BD: crate::pixel::BitDepth>(
     };
 
     // segment_id (pre-skip read). Port of decode.c:1577-1635.
+    // §5.20.5.2 derives skipped inter blocks in support and inactive
+    // superblocks. GDF, CCSO and normal neighbour updates still apply.
+    let bru_copy = recon
+        .frm_hdr
+        .bru
+        .as_ref()
+        .filter(|_| recon.lf_mask[recon.lf_idx].bru_mode(bx, by) != BruMode::Active)
+        .map(|b| b.reference as i8);
+    let inferred = bru_copy.is_some();
     let mut seg_pred = 0i32;
-    if fi.seg_enabled {
+    if !inferred && fi.seg_enabled {
         let bx_abs = bx;
         let by_abs = by;
         if !has_luma {
@@ -5451,7 +5514,8 @@ fn decode_b<BD: crate::pixel::BitDepth>(
     }
 
     // skip_mode
-    if (fi.seg_globalmv_mask | fi.seg_skip_mask) & (1 << b.seg_id) == 0
+    if !inferred
+        && (fi.seg_globalmv_mask | fi.seg_skip_mask) & (1 << b.seg_id) == 0
         && fi.skip_mode_enabled
         && bw4 * bh4 > 2
         && intra_region == 0
@@ -5463,7 +5527,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
     }
 
     // intra/inter decision
-    if b.skip_mode != 0 {
+    if inferred || b.skip_mode != 0 {
         b.is_intra = 0;
     } else if fi.is_inter_or_switch && intra_region == 0 {
         // avm `read_is_inter_block`: a block whose chroma is shared with its
@@ -5647,7 +5711,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
     }
 
     // skip_txfm
-    if fi.seg_skip_mask & (1 << b.seg_id) != 0 {
+    if inferred || fi.seg_skip_mask & (1 << b.seg_id) != 0 {
         b.skip_txfm = 1;
     } else if b.is_intra != 0 && !intrabc {
         if has_luma {
@@ -5662,7 +5726,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
     }
 
     // segment_id (post-skip read). Port of decode.c:1748-1802.
-    if fi.seg_enabled && fi.seg_update_map && !fi.seg_preskip {
+    if !inferred && fi.seg_enabled && fi.seg_update_map && !fi.seg_preskip {
         let bx_abs = bx;
         let by_abs = by;
         if !has_luma {
@@ -5754,7 +5818,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
     }
 
     // CDEF index. Port of decode.c:1835-1893.
-    if fi.cdef_enabled && (!skip_txfm || fi.cdef_on_skiptx) {
+    if !inferred && fi.cdef_enabled && (!skip_txfm || fi.cdef_on_skiptx) {
         let idx = (((bx & 0x30) >> 4) + ((by & 0x30) >> 2)) as usize;
         if recon.lf_mask[recon.lf_idx].cdef_idx[idx] == -1 {
             let v;
@@ -5868,7 +5932,9 @@ fn decode_b<BD: crate::pixel::BitDepth>(
     if has_luma && (bx | by) & (63 >> (2 - fi.sb128)) == 0 {
         let prev_qidx = recon.last_qidx;
         let have_delta_q = fi.delta_q_present && (bs != fi.root_bs || b.skip_txfm == 0);
-        if have_delta_q {
+        if inferred {
+            recon.last_qidx = fi.quant_yac;
+        } else if have_delta_q {
             if trace_blk {
                 let c = cdf_m.delta_q();
                 eprintln!("  CK delta_q_cdf {:?} rng={}", &c[..8], msac.dbg_rng());
@@ -6677,7 +6743,14 @@ fn decode_b<BD: crate::pixel::BitDepth>(
 
     // Inter mode path
     let mut mvprec_def = 1u8;
-    if b.is_intra == 0 && !intrabc {
+    if let Some(reference) = bru_copy {
+        b.ref_pair = RefPair { r: [reference, -1] };
+        b.data.inter = crate::levels::Av2BlockInter {
+            inter_mode: InterPredMode::NewMv as u8,
+            filter: crate::headers::FilterMode::Sharp8Tap as u8,
+            ..Default::default()
+        };
+    } else if b.is_intra == 0 && !intrabc {
         unsafe {
             b.data.inter.amvd = 0;
             b.data.inter.motion_mode = 0; // Translation
@@ -8089,6 +8162,19 @@ fn decode_b<BD: crate::pixel::BitDepth>(
         }
 
         // Inter context write-back
+        if let Some(bru) = &recon.frm_hdr.bru {
+            // §6.19.7.5: a coded block must not use the update target,
+            // including either input of a TIP prediction.
+            let refs = unsafe { b.ref_pair.r };
+            let target = bru.reference as i8;
+            if refs.contains(&target)
+                || (refs[0] == TIP_FRAME as i8 && recon.frm_hdr.tip.r#ref.contains(&target))
+            {
+                return Err(());
+            }
+        }
+    }
+    if b.is_intra == 0 && !intrabc {
         if has_luma {
             let aw = 1usize << b_dim[2];
             let lh = 1usize << b_dim[3];
@@ -8541,7 +8627,11 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             // Resolve the single-ref block MV (including TIP single-ref, ref0 ==
             // TIP_FRAME: dav2d resolves and splats these via splat_oneref_mv so
             // neighbouring blocks see ref[0] == TIP_FRAME in the refmvs grid).
-            if inter_mode == InterPredMode::GlobalMv as u8 {
+            if inferred {
+                // NEWMV is the neighbour mode, not an instruction to
+                // resolve a predictor. Both motion components are zero.
+                b.data.inter.mv = [Mv::default(); 2];
+            } else if inter_mode == InterPredMode::GlobalMv as u8 {
                 let gmv = crate::env::get_gmv_2d(
                     &recon.frm_hdr.gmv.m[refs[0] as usize],
                     bx,
@@ -8790,7 +8880,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             }
 
             // refmv bank + splat (decode.c:1307-1322 single-ref).
-            if recon.seq_hdr.refmv_bank {
+            if !inferred && recon.seq_hdr.refmv_bank {
                 crate::refmvs::bank_add(
                     &mut recon.rt.bank,
                     bs,
@@ -18155,6 +18245,12 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
             }
         }
 
+        let inferred = recon.frm_hdr.bru.is_some()
+            && recon.lf_mask[recon.lf_idx].bru_mode(*bx, *by) != BruMode::Active;
+        if bp == BlockPartition::Invalid && inferred {
+            // §5.20.3.2 retains forced edge splits before inferring NONE.
+            bp = BlockPartition::None;
+        }
         if bp == BlockPartition::Invalid {
             if cbs == BlockSize::Bs64x64
                 && lbs == BlockSize::Invalid
@@ -18383,7 +18479,8 @@ pub fn decode_sb<BD: crate::pixel::BitDepth>(
         *dir_ptr |= (dir as u8) as i32 | ((bp as i8 as i32) << 8);
 
         let mut unmix_bit = 0i32;
-        if fi.is_inter_or_switch
+        if !inferred
+            && fi.is_inter_or_switch
             && fi.ext_sdp
             && (cbs as i8 | lbs as i8) != BlockSize::Invalid as i8
             && bp != BlockPartition::None
