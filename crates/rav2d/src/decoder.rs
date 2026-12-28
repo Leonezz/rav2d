@@ -802,6 +802,62 @@ mod tests {
     }
 
     #[test]
+    fn malformed_bridge_never_replaces_the_previous_producer() {
+        let data = include_bytes!("../tests/data/mt-bridge-chain.obu");
+        let mut d = Decoder::open(&Settings {
+            n_threads: 1,
+            output_invisible_frames: true,
+            ..Default::default()
+        })
+        .unwrap();
+        d.send_data(Some(Data::wrap(data[..77].to_vec()))).unwrap();
+        let first = d.get_picture().unwrap().frame_hdr.clone().unwrap();
+        // Consume the following temporal delimiter before the next packet.
+        assert_eq!(d.get_picture().err(), Some(Rav2dError::Again));
+        let bridge = &data[77..84];
+        assert_eq!(bridge, [6, 0xcc, 0x20, 0x88, 0x37, 0x1b, 0x40]);
+        for (offset, value) in [
+            (3, 0x98), // unavailable source 1
+            (4, 0x07), // empty refresh mask
+            (4, 0x30), // width below half the original
+            (6, 0),    // missing trailing one
+            (6, 0x41), // nonzero padding
+        ] {
+            let mut broken = bridge.to_vec();
+            broken[offset] = value;
+            d.send_data(Some(Data::wrap(broken))).unwrap();
+            assert_eq!(d.get_picture().err(), Some(Rav2dError::InvalidData));
+            assert!(Arc::ptr_eq(
+                d.ctx.refs[0].p.frame_hdr.as_ref().unwrap(),
+                &first
+            ));
+            assert!(d.ctx.refs[1..].iter().all(|slot| slot.p.pic.is_none()));
+        }
+        for (bytes, index, size, mask) in [
+            (bridge, 0, (57, 55), 0x06),
+            (&data[84..91], 2, (32, 35), 0x30),
+        ] {
+            d.send_data(Some(Data::wrap(bytes.to_vec()))).unwrap();
+            let pic = d.get_picture().unwrap();
+            let hdr = pic.frame_hdr.as_ref().unwrap();
+            assert_eq!(hdr.obu_type, Some(crate::headers::ObuType::Bridge));
+            assert_eq!(hdr.refidx[0], index);
+            assert_eq!((pic.p.w, pic.p.h), size);
+            assert_eq!(hdr.refresh_frame_flags, mask);
+            assert_eq!(hdr.display_order_hint, first.display_order_hint);
+            assert_eq!(hdr.mlayer_id, 1);
+            for i in 0..8 {
+                if mask & (1 << i) != 0 {
+                    assert!(Arc::ptr_eq(
+                        d.ctx.refs[i].p.frame_hdr.as_ref().unwrap(),
+                        hdr
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn bridge_keeps_its_target_layers_and_rejects_unavailable_sources() {
         // AVM 1.0.0 M0 key with one additional M and T layer and
         // explicit dependency maps, including the T1 self dependency.

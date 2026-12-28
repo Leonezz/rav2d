@@ -6,7 +6,9 @@ use std::sync::Arc;
 use super::{FrameInput, ScaledDst, inter_mc_plane_scaled, reconstruct_and_store};
 use crate::{
     FrameHeader, Picture, PixelLayout, Rav2dError,
-    headers::{FhQuant, FilterMode, FrameType, PRIMARY_REF_NONE, REFS_PER_FRAME},
+    headers::{
+        FhQuant, FilterMode, FrameType, ObuType, PRIMARY_REF_NONE, REFS_PER_FRAME, SequenceHeader,
+    },
     internal::{DecoderContext, FrameContext},
     pixel::{BitDepth, BitDepth8, BitDepth16},
     tables::DEFAULT_WM_PARAMS,
@@ -21,17 +23,14 @@ pub(crate) fn reconstruct(
     (tlayer_id, mlayer_id): (u8, u8),
 ) -> Result<Arc<Picture>, Rav2dError> {
     let seq = ctx.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
-    if source >= seq.ref_frames
-        || refresh == 0
-        || (u32::from(refresh) >> seq.ref_frames) != 0
-        || tlayer_id > seq.max_tlayer_id
-        || mlayer_id > seq.max_mlayer_id
-        || producer.tlayer_id > tlayer_id
-        || producer.mlayer_id > mlayer_id
-        || seq.hbd > 1
-    {
-        return Err(Rav2dError::InvalidParam);
-    }
+    let hdr = header(
+        seq,
+        source,
+        producer,
+        (width, height),
+        refresh,
+        (tlayer_id, mlayer_id),
+    )?;
     let slot = &ctx.refs[usize::from(source)].p;
     let pic = slot.pic.as_ref().ok_or(Rav2dError::InvalidData)?;
     if slot
@@ -43,16 +42,9 @@ pub(crate) fn reconstruct(
             .as_ref()
             .is_none_or(|h| !Arc::ptr_eq(h, producer))
         || pic.seq_hdr.as_deref() != Some(seq.as_ref())
-        || producer.refresh_frame_flags & (1 << source) == 0
-        || producer.invalidated_alias(usize::from(source))
+        || (producer.width, producer.height) != (pic.p.w, pic.p.h)
     {
         return Err(Rav2dError::InvalidData);
-    }
-    let valid = |size: u32, reference: i32| {
-        reference > 0 && (reference as u32).div_ceil(2) <= size && size <= reference as u32
-    };
-    if !valid(width, pic.p.w) || !valid(height, pic.p.h) {
-        return Err(Rav2dError::InvalidParam);
     }
     if ctx.frame_size_limit != 0
         && u64::from(width) * u64::from(height) > u64::from(ctx.frame_size_limit)
@@ -60,9 +52,42 @@ pub(crate) fn reconstruct(
         return Err(Rav2dError::FrameTooLarge);
     }
 
+    reconstruct_and_store(ctx, 1, None, Arc::new(hdr), FrameInput::Bridge)
+}
+
+// Both submission paths create exactly the same prediction and refresh state.
+pub(crate) fn header(
+    seq: &SequenceHeader,
+    source: u8,
+    producer: &FrameHeader,
+    (width, height): (u32, u32),
+    refresh: u16,
+    (tlayer_id, mlayer_id): (u8, u8),
+) -> Result<FrameHeader, Rav2dError> {
+    let valid = |size: u32, reference: i32| {
+        reference > 0 && (reference as u32).div_ceil(2) <= size && size <= reference as u32
+    };
+    if source >= seq.ref_frames
+        || refresh == 0
+        || (u32::from(refresh) >> seq.ref_frames) != 0
+        || tlayer_id > seq.max_tlayer_id
+        || mlayer_id > seq.max_mlayer_id
+        || seq.hbd > 1
+        || !valid(width, producer.width)
+        || !valid(height, producer.height)
+    {
+        return Err(Rav2dError::InvalidParam);
+    }
+    if producer.refresh_frame_flags & (1 << source) == 0
+        || producer.invalidated_alias(usize::from(source))
+    {
+        return Err(Rav2dError::InvalidData);
+    }
+
     // Bridge implies PRIMARY_REF_NONE even for an inter source. Initial CDFs
     // use the source's base quantizer. Filters, segmentation and grain reset.
     let mut hdr = FrameHeader {
+        obu_type: Some(ObuType::Bridge),
         frame_type: FrameType::Inter,
         frame_offset: producer.frame_offset,
         display_order_hint: producer.display_order_hint,
@@ -90,8 +115,11 @@ pub(crate) fn reconstruct(
         },
         ..Default::default()
     };
+    if !seq.allows_reference(&hdr, producer) {
+        return Err(Rav2dError::InvalidParam);
+    }
     hdr.gmv.m.fill(DEFAULT_WM_PARAMS);
-    reconstruct_and_store(ctx, 1, None, Arc::new(hdr), FrameInput::Bridge)
+    Ok(hdr)
 }
 
 pub(super) fn predict(fc: &mut FrameContext) -> Result<(), ()> {

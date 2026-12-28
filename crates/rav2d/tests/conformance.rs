@@ -3407,6 +3407,43 @@ fn bit_exact_sb256_inter() {
     }
 }
 
+// AVM 1.0.0 --rawvideo --skip-film-grain. Two multi-slot refreshes
+// and out-of-order SEFs, short refreshes with sequence ID 15, then a
+// Switch that actually predicts from a downscaled bridge.
+#[test]
+fn bit_exact_bridge_obus_with_layered_refresh_and_redisplay() {
+    for (name, sizes, digest) in [
+        (
+            "mt-bridge-chain.obu",
+            &[(64, 64), (32, 35), (57, 55)][..],
+            "741a75935023e0db6b89fcfc55b9d67c",
+        ),
+        (
+            "mt-bridge-short.obu",
+            &[(64, 64), (64, 64), (55, 46), (33, 35)][..],
+            "6004ba4566c8b68173c7e0368269d412",
+        ),
+        (
+            "mt-bridge-switch.obu",
+            &[(64, 64), (32, 32), (64, 64)][..],
+            "29cdd02c49c9f2d99efd546ff2d24ddf",
+        ),
+    ] {
+        for threads in [1, 4] {
+            let frames = decode_threaded_output(&data(name), threads, false, false);
+            assert_eq!(frames.len(), sizes.len(), "{name}");
+            let mut output = Md5::new();
+            for (f, size) in frames.iter().zip(sizes) {
+                assert_eq!((f.w, f.h), *size, "{name}");
+                for plane in &f.planes {
+                    output.update(plane);
+                }
+            }
+            assert_eq!(output.finish(), digest, "{name} with {threads} threads");
+        }
+    }
+}
+
 #[test]
 fn bit_exact_high_chroma_bridge_planes() {
     use rav2d::{Data, Decoder, Settings};

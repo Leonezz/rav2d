@@ -4752,7 +4752,7 @@ fn reconstruct_and_store(
     // 28 of 41 test vectors (see zettel two-pass-decode-is-off). Turn it back
     // on together with the scheduler, gated by mt_matches_single_thread.
     let n_passes = 1;
-    if matches!(input, FrameInput::Bridge) {
+    if frame_hdr.obu_type == Some(crate::headers::ObuType::Bridge) {
         bridge::predict(&mut fc).map_err(|_| Rav2dError::InvalidData)?;
         save_inactive_mvs(&mut fc, 0);
     } else if let Some(bru) = frame_hdr.bru.as_ref().filter(|bru| bru.inactive) {

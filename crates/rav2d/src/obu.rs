@@ -1031,6 +1031,22 @@ fn parse_bru(
     Ok(())
 }
 
+// §5.18.2. Keys omit the presence bit in short form. Switch and RAS
+// always use full masks when their refresh is explicitly signalled.
+fn read_refresh(gb: &mut GetBits, seq: &SequenceHeader, kind: FrameType) -> Result<u16> {
+    if kind == FrameType::Switch || !seq.short_refresh_frame_flags {
+        return Ok(gb.get_bits(seq.ref_frames as i32) as u16);
+    }
+    if kind != FrameType::Key && gb.get_bit() == 0 {
+        return Ok(0);
+    }
+    let idx = gb.get_bits(seq.ref_frames_log2 as i32);
+    if idx >= u32::from(seq.ref_frames) {
+        return Err(Rav2dError::InvalidData);
+    }
+    Ok(1 << idx)
+}
+
 pub fn parse_frame_hdr(
     seqhdr: &SequenceHeader,
     refs: &[RefState; crate::headers::NUM_REF_FRAMES],
@@ -1082,10 +1098,45 @@ pub fn parse_frame_hdr(
             _ => return Err(Rav2dError::InvalidData),
         }
     } else {
-        gb.get_vlc() as u8
+        u8::try_from(gb.get_vlc()).map_err(|_| Rav2dError::InvalidData)?
     };
     if seqhdr_idx != seqhdr.id {
         return Err(Rav2dError::InvalidData);
+    }
+
+    // §§5.18.2, 5.18.4.2. A bridge is a complete header-only frame.
+    // The requested dimensions are caps, not unconditionally coded sizes.
+    if obu_type == ObuType::Bridge {
+        let index = gb.get_bits(seqhdr.ref_frames_log2 as i32) as usize;
+        if index >= usize::from(seqhdr.ref_frames)
+            || view.is_some_and(|v| v.valid_slots & (1 << index) == 0)
+        {
+            return Err(Rav2dError::InvalidData);
+        }
+        let producer = refs[index]
+            .p
+            .frame_hdr
+            .as_ref()
+            .ok_or(Rav2dError::InvalidData)?;
+        if producer.xlayer_id != hdr.xlayer_id {
+            return Err(Rav2dError::InvalidData);
+        }
+        let refresh = if gb.get_bit() != 0 {
+            read_refresh(gb, seqhdr, FrameType::Inter)?
+        } else {
+            1 << index
+        };
+        let width = (gb.get_bits(seqhdr.width_n_bits as i32) + 1).min(producer.width as u32);
+        let height = (gb.get_bits(seqhdr.height_n_bits as i32) + 1).min(producer.height as u32);
+        return crate::decode::bridge::header(
+            seqhdr,
+            index as u8,
+            producer,
+            (width, height),
+            refresh,
+            (layers.0, layers.1),
+        )
+        .map_err(|_| Rav2dError::InvalidData);
     }
 
     hdr.show_existing_frame = matches!(obu_type, ObuType::LeadingSef | ObuType::Sef) as u8;
@@ -1152,7 +1203,7 @@ pub fn parse_frame_hdr(
                 hdr.frame_type = FrameType::Switch;
                 hdr.restricted_prediction_switch = gb.get_bit() != 0;
             }
-            ObuType::LeadingTip | ObuType::Tip | ObuType::Bridge => {
+            ObuType::LeadingTip | ObuType::Tip => {
                 hdr.frame_type = FrameType::Inter;
             }
             _ => {
@@ -1178,13 +1229,11 @@ pub fn parse_frame_hdr(
                 }
             }
         }
-        if obu_type != ObuType::Bridge {
-            if obu_type != ObuType::OpenLoopKf {
-                hdr.show_immediate = gb.get_bit() as u8;
-            }
-            if hdr.show_immediate == 0 && !seqhdr.monotonic {
-                hdr.show_implicit = gb.get_bit() as u8;
-            }
+        if obu_type != ObuType::OpenLoopKf {
+            hdr.show_immediate = gb.get_bit() as u8;
+        }
+        if hdr.show_immediate == 0 && !seqhdr.monotonic {
+            hdr.show_implicit = gb.get_bit() as u8;
         }
     }
 
@@ -1224,21 +1273,8 @@ pub fn parse_frame_hdr(
                 hdr.refresh_frame_flags |= 1 << index;
             }
         }
-    } else if hdr.frame_type == FrameType::Switch {
-        hdr.refresh_frame_flags = gb.get_bits(seqhdr.ref_frames as i32) as u16;
-    } else if seqhdr.short_refresh_frame_flags {
-        // A key in an embedded sequence also refreshes one slot. The
-        // presence flag is only signalled on non-key, non-switch frames.
-        let refresh = hdr.frame_type == FrameType::Key || gb.get_bit() != 0;
-        if refresh {
-            let refresh_idx = gb.get_bits(seqhdr.ref_frames_log2 as i32);
-            if refresh_idx >= seqhdr.ref_frames as u32 {
-                return Err(Rav2dError::InvalidData);
-            }
-            hdr.refresh_frame_flags = 1 << refresh_idx;
-        }
     } else {
-        hdr.refresh_frame_flags = gb.get_bits(seqhdr.ref_frames as i32) as u16;
+        hdr.refresh_frame_flags = read_refresh(gb, seqhdr, hdr.frame_type)?;
     }
 
     let mut tip_output_frame = false;
@@ -1247,9 +1283,8 @@ pub fn parse_frame_hdr(
     if hdr.is_inter_or_switch() {
         // dav2d 86ca0fdb: with explicit_ref_frame_map on in the sequence, each
         // frame says whether it uses it.
-        let explicit_ref_frame_map = obu_type != ObuType::Bridge
-            && (hdr.frame_type == FrameType::Switch
-                || (seqhdr.explicit_ref_frame_map && gb.get_bit() != 0));
+        let explicit_ref_frame_map = hdr.frame_type == FrameType::Switch
+            || (seqhdr.explicit_ref_frame_map && gb.get_bit() != 0);
         if !explicit_ref_frame_map && hdr.restricted_references != 0 {
             return Err(Rav2dError::InvalidData);
         }
@@ -1303,10 +1338,7 @@ pub fn parse_frame_hdr(
 
         if seqhdr.bru
             && hdr.frame_type == FrameType::Inter
-            && !matches!(
-                obu_type,
-                ObuType::Tip | ObuType::LeadingTip | ObuType::Bridge
-            )
+            && !matches!(obu_type, ObuType::Tip | ObuType::LeadingTip)
             && gb.get_bit() != 0
         {
             check_bru_order(seqhdr, refs, hdr.display_order_hint, view)?;
@@ -3157,10 +3189,11 @@ pub fn parse_obus(
             let header_end = gb.pos();
 
             let inactive = c.frame_hdr.as_ref().is_some_and(|hdr| hdr.bru_inactive());
+            let strict_tail = inactive || obu_type == ObuType::Bridge;
             let header_only = header_only || inactive;
             if header_only {
-                check_trailing_bits(&mut gb, c.strict_std_compliance || inactive)?;
-                if inactive {
+                check_trailing_bits(&mut gb, c.strict_std_compliance || strict_tail)?;
+                if strict_tail {
                     while !gb.pos().is_multiple_of(8) {
                         if gb.get_bit() != 0 || gb.has_error() {
                             return Err(Rav2dError::InvalidData);
@@ -3306,7 +3339,8 @@ pub fn parse_obus(
             c.frame_hdr = None;
         } else {
             let total_tiles = fh.tiling.t.cols as i32 * fh.tiling.t.rows as i32;
-            let frame_without_data = fh.tip.frame_mode == 2 || fh.bru_inactive();
+            let frame_without_data =
+                fh.tip.frame_mode == 2 || fh.bru_inactive() || fh.obu_type == Some(ObuType::Bridge);
             if c.n_tiles == total_tiles || frame_without_data {
                 if !frame_without_data && c.n_tile_data == 0 {
                     return Err(Rav2dError::InvalidData);
