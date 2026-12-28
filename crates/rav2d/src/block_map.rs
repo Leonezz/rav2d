@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 mod sample;
 pub use crate::headers::FilterMode;
-pub use sample::{SamplePlan, SampleTap};
+pub use sample::{PreparedSample, SamplePlan, SampleTap};
 
 /// A native block motion vector in eighths of a luma sample. A scaled
 /// reference additionally requires coordinate scaling during prediction.
@@ -71,8 +71,8 @@ pub struct Block {
     pub intra_mode: Option<u8>,
     /// Inter mode before any implicit optical-flow refinement (§5.20.7.6).
     pub inter_mode: Option<u8>,
-    /// Resolved filter selector for a simple single-reference translation.
-    /// Use [BlockMap::sample_at] for the actual per-plane kernel and reads.
+    /// Resolved filter selector for translational inter prediction. Use
+    /// [BlockMap::sample_at] or [BlockMap::average_at] to check eligibility.
     pub interpolation_filter: Option<FilterMode>,
     /// Local inter references only. Neither IBC nor TIP names a normal slot.
     pub references: [Option<BlockReference>; 2],
@@ -171,7 +171,7 @@ impl BlockMap {
         Some((address, self.blocks().get((address & INDEX_MASK) as usize)?))
     }
 
-    /// Return the owning luma leaf and an unscaled, unweighted translation
+    /// Return the owning luma leaf and a single, unscaled, unweighted translation
     /// plan without residuals, loop filtering or output grain.
     /// Inputs and returned coordinates use coded plane samples (0 = Y,
     /// 1 = Cb, 2 = Cr). The leaf's MV is still in eighths of a luma sample.
@@ -180,6 +180,27 @@ impl BlockMap {
     /// Fractional interpolation is limited to unsplit MC units (up to
     /// 64x64 luma samples).
     pub fn sample_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, SamplePlan)> {
+        self.input_at(plane, x, y, None)
+    }
+
+    /// Two unscaled translations combined by a plain equal-weight average
+    /// (§7.13.3.14). The same plane, filtering and residual checks as
+    /// [Self::sample_at] apply. Each plan belongs to the corresponding
+    /// reference in the leaf. Prepare both inputs before averaging. A masked,
+    /// weighted, refined or split prediction cannot be represented here.
+    pub fn average_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, [SamplePlan; 2])> {
+        let (block, first) = self.input_at(plane, x, y, Some(0))?;
+        let (_, second) = self.input_at(plane, x, y, Some(1))?;
+        Some((block, [first, second]))
+    }
+
+    fn input_at(
+        &self,
+        plane: usize,
+        x: u32,
+        y: u32,
+        leg: Option<u8>,
+    ) -> Option<(&Block, SamplePlan)> {
         let s = self.sampling;
         if plane >= 3 || s.unfiltered & (1 << plane) == 0 {
             return None;
@@ -190,10 +211,10 @@ impl BlockMap {
             (i32::from(s.ss_hor), i32::from(s.ss_ver), PLAIN_CHROMA)
         };
         let (address, block) = self.entry(x.checked_mul(1 << sx)?, y.checked_mul(1 << sy)?)?;
-        if address & flag == 0 {
+        if address & flag == 0 || leg.is_some() != block.references[1].is_some() {
             return None;
         }
-        let mv = block.references[0]?.translation?;
+        let mv = block.references[usize::from(leg.unwrap_or(0))]?.translation?;
         let (dx, mx) = crate::decode::unscaled_axis(x as i32, mv.dx_8, sx);
         let (dy, my) = crate::decode::unscaled_axis(y as i32, mv.dy_8, sy);
         // The index spans exactly fc.bw * fc.bh, including padding.
@@ -206,6 +227,7 @@ impl BlockMap {
             [mx as u8, my as u8],
             [(4 * width) >> sx, (4 * height) >> sy],
             [block.width >> sx, block.height >> sy],
+            leg,
         )?;
         Some((block, plan))
     }
@@ -240,8 +262,8 @@ impl Capture {
         Self(Builder::new(fc, max_bytes, grain))
     }
 
-    /// Only the actual single-reference MC branch can mark a leaf. Split
-    /// reconstruction units share the same leaf's mode, reference and MV.
+    /// Only plain single-reference MC and the actual equal-average branch
+    /// can mark a leaf. Split compound units may make different mask choices.
     pub(crate) fn plain_luma(&mut self) {
         if let Ok(builder) = &mut self.0 {
             builder.plain |= PLAIN_LUMA;
@@ -414,8 +436,13 @@ impl Builder {
             && block.prediction == Prediction::Inter
             && matches!(
                 block.references,
-                [Some(BlockReference { scaled: false, .. }), None]
-            );
+                [
+                    Some(BlockReference { scaled: false, .. }),
+                    None | Some(BlockReference { scaled: false, .. })
+                ]
+            )
+            && (block.references[1].is_none()
+                || block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE);
         let address = index as u32 | if eligible { plain } else { 0 };
         // Retain the actual leaf dimensions, clipping only the 4x4 lookup grid.
         let end = (col + block.width as usize / 4).min(*stride);
@@ -508,7 +535,7 @@ impl Block {
         } else {
             Inter
         };
-        if self.prediction == Inter && self.references[1].is_none() {
+        if self.prediction == Inter {
             use FilterMode::*;
             self.interpolation_filter = [Regular8Tap, Smooth8Tap, Sharp8Tap, Bilinear]
                 .get(inter.filter as usize)

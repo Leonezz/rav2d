@@ -10255,10 +10255,8 @@ fn inter_mc_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
     let right = cur_bw * 4 >> plss_hor;
     let bottom = cur_bh * 4 >> plss_ver;
 
-    let mx = mvx & (15 >> (plss_hor == 0) as i32);
-    let my = mvy & (15 >> (plss_ver == 0) as i32);
-    let dx = bx * h_mul + (mvx >> (3 + plss_hor));
-    let dy = by * v_mul + (mvy >> (3 + plss_ver));
+    let (dx, mx) = unscaled_axis(bx * h_mul, mvx, plss_hor);
+    let (dy, my) = unscaled_axis(by * v_mul, mvy, plss_ver);
 
     // As in inter_mc_plane_8bpc: clip to the 8-aligned frame extent.
     let iw = right;
@@ -10272,8 +10270,6 @@ fn inter_mc_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
     let w = (bw4 * h_mul) as usize;
     let h = (bh4 * v_mul) as usize;
     let tmp_stride = w;
-    let mxf = mx << (plss_hor == 0) as i32;
-    let myf = my << (plss_ver == 0) as i32;
     let is_bilin = filter == 3;
 
     let mut emu_buf = if need_emu {
@@ -10316,8 +10312,8 @@ fn inter_mc_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
                 src_stride,
                 w,
                 h,
-                mxf,
-                myf,
+                mx,
+                my,
             );
         } else {
             crate::mc_neon::prep_8tap_8bpc(
@@ -10328,8 +10324,8 @@ fn inter_mc_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
                 src_stride,
                 w,
                 h,
-                mxf,
-                myf,
+                mx,
+                my,
                 filter as i32,
             );
         }
@@ -10342,8 +10338,8 @@ fn inter_mc_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
             src_stride,
             w,
             h,
-            mxf,
-            myf,
+            mx,
+            my,
         );
     } else {
         crate::mc::prep_8tap(
@@ -10355,8 +10351,8 @@ fn inter_mc_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
             src_stride,
             w,
             h,
-            mxf,
-            myf,
+            mx,
+            my,
             filter as i32,
         );
     }
@@ -12571,6 +12567,19 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                             w,
                             h,
                         );
+                        // The blend decision is local to this plane. In
+                        // particular an AVG syntax mode may use a BACP mask.
+                        #[cfg(feature = "block-map")]
+                        if let Some((capture, _)) = &mut recon.capture
+                            && !is_opfl
+                            && warp_use == [false; 2]
+                            && motion_mode == MotionMode::Translation as u8
+                            && comp_type == crate::levels::CompInterType::Avg as u8
+                            && refp.iter().all(|p| p.data[0].is_some())
+                            && recon.coef_source != CoefSource::Consume
+                        {
+                            capture.plain_luma();
+                        }
                     }
                 } else {
                     mc_w_avg(
@@ -12909,6 +12918,22 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                                 mc_mask(bd, dst, uv_stride, &tmp0[0], &tmp1[0], cw, ch, seg_mask);
                             } else {
                                 mc_avg(bd, dst, uv_stride, &tmp0[0], &tmp1[0], cw, ch);
+                                // Cb selected the mask and Cr reused it. Both
+                                // went through the same unrefined MC branch.
+                                #[cfg(feature = "block-map")]
+                                if let Some((capture, _)) = &mut recon.capture
+                                    && pl == 2
+                                    && has_luma
+                                    && warp_use == [false; 2]
+                                    && motion_mode == MotionMode::Translation as u8
+                                    && comp_type == crate::levels::CompInterType::Avg as u8
+                                    && refp
+                                        .iter()
+                                        .all(|p| p.data[1].is_some() && p.data[2].is_some())
+                                    && recon.coef_source != CoefSource::Consume
+                                {
+                                    capture.plain_chroma();
+                                }
                             }
                         }
                     } else {

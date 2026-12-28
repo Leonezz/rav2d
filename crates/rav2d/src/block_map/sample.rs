@@ -21,6 +21,7 @@ pub struct SampleTap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplePlan {
     bit_depth: u8,
+    leg: Option<u8>,
     origin: [i32; 2],
     phase: [u8; 2],
     extent: [usize; 2],
@@ -39,6 +40,7 @@ impl SamplePlan {
         phase: [u8; 2],
         extent: [usize; 2],
         [w, h]: [u32; 2],
+        leg: Option<u8>,
     ) -> Option<Self> {
         let filter = if phase == [0, 0] {
             None
@@ -60,6 +62,7 @@ impl SamplePlan {
         };
         Some(Self {
             bit_depth,
+            leg,
             origin,
             phase,
             extent,
@@ -72,6 +75,11 @@ impl SamplePlan {
     /// The returned tap weights reflect any narrow-block substitution.
     pub fn filter(&self) -> Option<FilterMode> {
         self.filter
+    }
+
+    /// Reference order (0 or 1) for an average, None for a single prediction.
+    pub fn average_input(&self) -> Option<u8> {
+        self.leg
     }
 
     /// Horizontal and vertical phases in sixteenths of a component sample.
@@ -106,7 +114,11 @@ impl SamplePlan {
     /// Replay one sample using the decoder's actual filters, rounding and
     /// clipping. Supply values from the indicated source plane in row-major
     /// order. Missing or out-of-range input stops the query and returns None.
+    /// One half of an average has no independent rounded result.
     pub fn predict(&self, read: impl FnMut(SampleTap) -> Option<u16>) -> Option<u16> {
+        if self.leg.is_some() {
+            return None;
+        }
         match self.bit_depth {
             8 => self.predict_with(BitDepth8, read),
             10 => self.predict_with(BitDepth16::new(10), read),
@@ -114,11 +126,22 @@ impl SamplePlan {
         }
     }
 
-    fn predict_with<BD: BitDepth>(
+    /// Unrounded input for [PreparedSample::average]. Only plans from
+    /// [super::BlockMap::average_at] can be used for this operation.
+    pub fn prepare(&self, read: impl FnMut(SampleTap) -> Option<u16>) -> Option<PreparedSample> {
+        let leg = self.leg?;
+        match self.bit_depth {
+            8 => self.prepare_with(BitDepth8, leg, read),
+            10 => self.prepare_with(BitDepth16::new(10), leg, read),
+            _ => None,
+        }
+    }
+
+    fn load<BD: BitDepth>(
         &self,
         bd: BD,
         mut read: impl FnMut(SampleTap) -> Option<u16>,
-    ) -> Option<u16> {
+    ) -> Option<([BD::Pixel; 64], usize, usize)> {
         let horizontal = self.axis(0);
         let vertical = self.axis(1);
         let mut src = [BD::Pixel::default(); 64];
@@ -140,8 +163,18 @@ impl SamplePlan {
                 *inputs.next()? = BD::Pixel::from_i32(i32::from(value));
             }
         }
-        let mut dst = [BD::Pixel::default()];
         let stride = horizontal.len();
+        let off = horizontal.before() as usize + stride * vertical.before() as usize;
+        Some((src, off, stride))
+    }
+
+    fn predict_with<BD: BitDepth>(
+        &self,
+        bd: BD,
+        read: impl FnMut(SampleTap) -> Option<u16>,
+    ) -> Option<u16> {
+        let (src, off, stride) = self.load(bd, read)?;
+        let mut dst = [BD::Pixel::default()];
         match self.filter {
             None => return Some(src[0].as_u16()),
             Some(FilterMode::Bilinear) => {
@@ -149,7 +182,6 @@ impl SamplePlan {
                 mc::put_bilin(bd, &mut dst, 1, &src, stride, 1, 1, mx, my);
             }
             Some(mode) => {
-                let off = horizontal.before() as usize + stride * vertical.before() as usize;
                 mc::put_8tap_filtered(
                     bd,
                     &mut dst,
@@ -165,6 +197,82 @@ impl SamplePlan {
                 );
             }
         }
+        Some(dst[0].as_u16())
+    }
+
+    fn prepare_with<BD: BitDepth>(
+        &self,
+        bd: BD,
+        leg: u8,
+        read: impl FnMut(SampleTap) -> Option<u16>,
+    ) -> Option<PreparedSample> {
+        let (src, off, stride) = self.load(bd, read)?;
+        let mut tmp = [0i16];
+        match self.filter {
+            None => mc::prep(bd, &mut tmp, 1, &src, stride, 1, 1),
+            Some(FilterMode::Bilinear) => {
+                let [mx, my] = self.phase.map(i32::from);
+                mc::prep_bilin(bd, &mut tmp, 1, &src, stride, 1, 1, mx, my);
+            }
+            Some(mode) => mc::prep_8tap_filtered(
+                bd,
+                &mut tmp,
+                1,
+                &src,
+                off,
+                stride,
+                1,
+                1,
+                mode as i32,
+                self.taps[0],
+                self.taps[1],
+            ),
+        }
+        Some(PreparedSample {
+            interpolated: i32::from(tmp[0]) + mc::prep_bias(bd),
+            fractional_bits: mc::intermediate_bits(bd) as u8,
+            bit_depth: self.bit_depth,
+            leg,
+        })
+    }
+}
+
+/// One high-precision input of an equal-weight average (§7.13.3.14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparedSample {
+    interpolated: i32,
+    fractional_bits: u8,
+    bit_depth: u8,
+    leg: u8,
+}
+
+impl PreparedSample {
+    /// Signed prediction before final rounding and clipping, with the
+    /// decoder's internal storage bias removed.
+    pub fn interpolated(self) -> i32 {
+        self.interpolated
+    }
+
+    pub fn fractional_bits(self) -> u8 {
+        self.fractional_bits
+    }
+
+    /// Supply both prepared inputs of the same sample in reference order.
+    pub fn average(self, other: Self) -> Option<u16> {
+        if (self.leg, other.leg) != (0, 1) || self.bit_depth != other.bit_depth {
+            return None;
+        }
+        match self.bit_depth {
+            8 => self.average_with(BitDepth8, other),
+            10 => self.average_with(BitDepth16::new(10), other),
+            _ => None,
+        }
+    }
+
+    fn average_with<BD: BitDepth>(self, bd: BD, other: Self) -> Option<u16> {
+        let mut dst = [BD::Pixel::default()];
+        let raw = |p: Self| i16::try_from(p.interpolated - mc::prep_bias(bd)).ok();
+        mc::avg(bd, &mut dst, 1, &[raw(self)?], &[raw(other)?], 1, 1);
         Some(dst[0].as_u16())
     }
 }
@@ -202,6 +310,7 @@ fn bilinear_reads_only_two_positions_per_fractional_axis() {
     ] {
         let plan = SamplePlan {
             bit_depth: 10,
+            leg: None,
             origin: [0, 0],
             phase,
             extent: [2, 2],

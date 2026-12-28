@@ -92,6 +92,7 @@ fn native_leaves_and_ranked_references() {
     let compound = next(&mut d);
     let masked = compound.at(64, 0).unwrap();
     assert_eq!(masked.prediction, Prediction::Masked);
+    assert_eq!(compound.average_at(0, 64, 0), None);
     assert!(
         masked
             .references
@@ -137,6 +138,7 @@ fn segment_deltas_edge_padding_and_implied_refinement() {
     }
     let refined = next(&mut d);
     let block = refined.at(8, 16).unwrap();
+    assert_eq!(refined.average_at(0, 8, 16), None);
     assert_eq!(
         (block.inter_mode, block.prediction),
         (Some(18), Prediction::Refined)
@@ -460,6 +462,132 @@ fn switchable_filters_are_resolved_per_leaf_before_the_map_is_released() {
             output.plane_row_u8(1, y as usize).unwrap()[x as usize],
             expected
         );
+    }
+}
+
+#[test]
+fn average_preserves_both_unrounded_inputs_and_their_own_plane_decisions() {
+    // AVM 1.0.0 rawvideo. Coded picture 6 of aspect2 is displayed at
+    // index 3. The other checks use display 1. Independently rounding
+    // either direction first can change the final sample by one.
+    let aspect = include_bytes!("data/avmenc/avmenc-aspect2.obu").as_slice();
+    let hbd = include_bytes!("data/avmenc/avmenc-b10.obu").as_slice();
+    let i422 = include_bytes!("data/avmenc/avmenc-i422.obu").as_slice();
+    let i444 = include_bytes!("data/avmenc/avmenc-i444.obu").as_slice();
+    for threads in [1, 4] {
+        for (stream, target, plane, x, y, sources, slots, phases, values, expected) in [
+            (
+                aspect,
+                5,
+                1,
+                19,
+                2,
+                [0, 4],
+                [0, 3],
+                [[8, 0], [8, 2]],
+                [2057, 2047],
+                128,
+            ),
+            (
+                aspect,
+                6,
+                2,
+                7,
+                20,
+                [3, 4],
+                [2, 3],
+                [[14, 3], [2, 13]],
+                [2000, 2012],
+                125,
+            ),
+            (
+                hbd,
+                3,
+                1,
+                9,
+                9,
+                [0, 2],
+                [0, 2],
+                [[14, 0], [0, 0]],
+                [7578, 7664],
+                476,
+            ),
+            (
+                i422,
+                3,
+                1,
+                12,
+                0,
+                [0, 2],
+                [0, 2],
+                [[0, 0], [8, 0]],
+                [2016, 1992],
+                125,
+            ),
+            (
+                i444,
+                3,
+                1,
+                16,
+                16,
+                [0, 2],
+                [0, 2],
+                [[12, 0], [0, 0]],
+                [1930, 1984],
+                122,
+            ),
+        ] {
+            let mut d = decoder(stream, threads, true);
+            let refs: Vec<_> = (0..target).map(|_| d.get_picture().unwrap()).collect();
+            let (picture, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+            let map = map.unwrap();
+            let (block, plans) = map.average_at(plane, x, y).unwrap();
+            assert_eq!(map.sample_at(plane, x, y), None);
+            assert_eq!(block.references.map(|r| r.unwrap().slot), slots);
+            assert_eq!(plans.map(|p| p.phase()), phases);
+            assert_eq!(plans.map(|p| p.average_input()), [Some(0), Some(1)]);
+            if stream == hbd || (stream == aspect && target == 5) {
+                // The same leaf cannot be traced on filtered Y or Cr.
+                assert_eq!(map.average_at(0, 2 * x, 2 * y), None);
+                assert_eq!(map.average_at(2, x, y), None);
+            }
+            drop(map);
+            let sample = |pic: &Picture, x, y| {
+                if pic.p.bpc == 8 {
+                    pic.plane_row_u8(plane, y)?.get(x).copied().map(u16::from)
+                } else {
+                    pic.plane_row_u16(plane, y)?.get(x).copied()
+                }
+            };
+            let [a, b] = [0, 1].map(|i| {
+                let src: &Picture = &refs[sources[i]];
+                assert_ne!(
+                    src.frame_hdr.as_ref().unwrap().refresh_frame_flags & (1 << slots[i]),
+                    0
+                );
+                let plan = plans[i];
+                assert_eq!(plan.predict(|_| unreachable!()), None);
+                assert_eq!(plan.prepare(|_| None), None);
+                assert_eq!(plan.prepare(|_| Some(1 << picture.p.bpc)), None);
+                let mut n = 0;
+                let input = plan
+                    .prepare(|tap| {
+                        n += 1;
+                        sample(src, tap.at.0 as usize, tap.at.1 as usize)
+                    })
+                    .unwrap();
+                assert_eq!(n, plan.tap_count());
+                assert_eq!(input.fractional_bits(), 4);
+                assert_eq!(input.interpolated(), values[i]);
+                input
+            });
+            assert_eq!(a.average(a), None);
+            assert_eq!(b.average(a), None);
+            assert_eq!(a.average(b), Some(expected));
+            assert_eq!(sample(&picture, x as usize, y as usize), Some(expected));
+            let [r0, r1] = values.map(|v| (v + 8) >> 4);
+            assert_eq!((r0 + r1 + 1) >> 1, i32::from(expected) + 1);
+        }
     }
 }
 

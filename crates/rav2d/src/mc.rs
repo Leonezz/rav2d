@@ -19,7 +19,7 @@ pub(crate) fn intermediate_bits<BD: BitDepth>(bd: BD) -> i32 {
 /// `PREP_BIAS` (mc_tmpl.c): 0 for 8bpc, 8192 for HBD. The MC prep tmp buffer
 /// stays `int16_t` for both; the bias keeps HBD prepped values in i16 range.
 #[inline(always)]
-fn prep_bias<BD: BitDepth>(_bd: BD) -> i32 {
+pub(crate) fn prep_bias<BD: BitDepth>(_bd: BD) -> i32 {
     if BD::BPC == 8 { 0 } else { 8192 }
 }
 
@@ -629,11 +629,41 @@ pub fn prep_8tap<BD: BitDepth>(
     my: i32,
     filter_type: i32,
 ) {
+    let fh = get_h_filter(mx, filter_type, w);
+    let fv = get_v_filter(my, filter_type, h);
+    prep_8tap_filtered(
+        bd,
+        tmp,
+        tmp_stride,
+        src,
+        src_off,
+        src_stride,
+        w,
+        h,
+        filter_type,
+        fh,
+        fv,
+    );
+}
+
+// Select taps at the original unit width and height even for a 1x1 replay.
+#[inline(always)]
+pub(crate) fn prep_8tap_filtered<BD: BitDepth>(
+    bd: BD,
+    tmp: &mut [i16],
+    tmp_stride: usize,
+    src: &[BD::Pixel],
+    src_off: usize,
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    filter_type: i32,
+    fh: Option<[i8; 8]>,
+    fv: Option<[i8; 8]>,
+) {
     let bits = 6 + (filter_type < 0) as i32;
     let intermediate_bits = intermediate_bits(bd);
     let bias = prep_bias(bd) as i16;
-    let fh = get_h_filter(mx, filter_type, w);
-    let fv = get_v_filter(my, filter_type, h);
     let ss = src_stride as isize;
 
     match (fh, fv) {
