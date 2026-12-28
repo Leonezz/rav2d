@@ -5509,7 +5509,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
         .filter(|_| recon.lf_mask[recon.lf_idx].bru_mode(bx, by) != BruMode::Active)
         .map(|b| b.reference as i8);
     let inferred = bru_copy.is_some();
-    let mut seg_pred = 0i32;
+    let mut seg_pred = 0u8;
     if !inferred && fi.seg_enabled {
         let bx_abs = bx;
         let by_abs = by;
@@ -5530,7 +5530,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
         } else if fi.seg_preskip {
             seg_pred = if fi.seg_temporal {
                 let ctx = a.seg_pred[bx4] as usize + l.seg_pred[by4] as usize;
-                msac.decode_bool_adapt(cdf_m.seg_pred(ctx)) as i32
+                msac.decode_bool_adapt(cdf_m.seg_pred(ctx)) as u8
             } else {
                 0
             };
@@ -5808,7 +5808,7 @@ fn decode_b<BD: crate::pixel::BitDepth>(
                 recon.cur_segmap[(bx_abs as isize + by_abs as isize * recon.b4_stride) as usize];
         } else if b.skip_txfm == 0 && fi.seg_temporal && {
             let ctx = a.seg_pred[bx4] as usize + l.seg_pred[by4] as usize;
-            seg_pred = msac.decode_bool_adapt(cdf_m.seg_pred(ctx)) as i32;
+            seg_pred = msac.decode_bool_adapt(cdf_m.seg_pred(ctx)) as u8;
             seg_pred != 0
         } {
             if let Some(prev) = recon.prev_segmap {
@@ -5862,6 +5862,14 @@ fn decode_b<BD: crate::pixel::BitDepth>(
         if trace_blk {
             eprintln!("  CK post_segid seg_id={} rng={}", b.seg_id, msac.dbg_rng());
         }
+    }
+
+    // §§5.20.7.2, 8.3.2: the next block uses the above and left prediction
+    // flags, independent of the current prediction mode. A chroma-only
+    // partition must leave the luma contexts intact.
+    if has_luma {
+        a.seg_pred[bx4..bx4 + bw4 as usize].fill(seg_pred);
+        l.seg_pred[by4..by4 + bh4 as usize].fill(seg_pred);
     }
 
     let skip_txfm = has_luma && b.skip_txfm != 0;
@@ -6582,7 +6590,6 @@ fn decode_b<BD: crate::pixel::BitDepth>(
         a.multi_mrl[bx4..bx4 + aw].fill(multi_mrl);
         a.dip[bx4..bx4 + aw].fill((dip_val != 0) as u8);
         a.pal_sz[bx4..bx4 + aw].fill(pal_sz_val);
-        a.seg_pred[bx4..bx4 + aw].fill(seg_pred as u8);
         a.skip_mode[bx4..bx4 + aw].fill(0);
         a.intra[bx4..bx4 + aw].fill(1);
         a.intrabc[bx4..bx4 + aw].fill(0);
@@ -6605,7 +6612,6 @@ fn decode_b<BD: crate::pixel::BitDepth>(
         l.multi_mrl[by4..by4 + lh].fill(multi_mrl);
         l.dip[by4..by4 + lh].fill((dip_val != 0) as u8);
         l.pal_sz[by4..by4 + lh].fill(pal_sz_val);
-        l.seg_pred[by4..by4 + lh].fill(seg_pred as u8);
         l.skip_mode[by4..by4 + lh].fill(0);
         l.intra[by4..by4 + lh].fill(1);
         l.intrabc[by4..by4 + lh].fill(0);
@@ -6767,7 +6773,6 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             a.multi_mrl[bx4..bx4 + aw].fill(0);
             a.dip[bx4..bx4 + aw].fill(0);
             a.pal_sz[bx4..bx4 + aw].fill(0);
-            a.seg_pred[bx4..bx4 + aw].fill(0);
             a.skip_mode[bx4..bx4 + aw].fill(0);
             a.intrabc[bx4..bx4 + aw].fill(1);
             a.morph_pred[bx4..bx4 + aw].fill(morph_pred);
@@ -6789,7 +6794,6 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             l.multi_mrl[by4..by4 + lh].fill(0);
             l.dip[by4..by4 + lh].fill(0);
             l.pal_sz[by4..by4 + lh].fill(0);
-            l.seg_pred[by4..by4 + lh].fill(0);
             l.skip_mode[by4..by4 + lh].fill(0);
             l.intrabc[by4..by4 + lh].fill(1);
             l.morph_pred[by4..by4 + lh].fill(morph_pred);
@@ -8273,7 +8277,6 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             let refs = unsafe { b.ref_pair.r };
             let filter_val = unsafe { b.data.inter.filter };
 
-            a.seg_pred[bx4..bx4 + aw].fill(0);
             a.skip_mode[bx4..bx4 + aw].fill(b.skip_mode);
             a.intra[bx4..bx4 + aw].fill(0);
             a.intrabc[bx4..bx4 + aw].fill(0);
@@ -8294,7 +8297,6 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             a.amvd[bx4..bx4 + aw].fill(amvd as u8);
             a.mvprec[bx4..bx4 + aw].fill(mvprec_def);
 
-            l.seg_pred[by4..by4 + lh].fill(0);
             l.skip_mode[by4..by4 + lh].fill(b.skip_mode);
             l.intra[by4..by4 + lh].fill(0);
             l.intrabc[by4..by4 + lh].fill(0);
@@ -21437,6 +21439,86 @@ mod tests {
         assert_eq!(b.skip_mode, 0);
         assert_eq!(b.skip_txfm, 0);
         assert_eq!(b.intrabc, 0);
+    }
+
+    #[test]
+    fn test_temporal_segment_prediction_neighbours() {
+        for preskip in [false, true] {
+            let fi = SbFrameInfo {
+                bw: 64,
+                bh: 64,
+                tile_col_end: 64,
+                tile_row_end: 64,
+                sb_step: 16,
+                is_inter_or_switch: true,
+                n_ref_frames: 1,
+                allow_intrabc: true,
+                seg_enabled: true,
+                seg_update_map: true,
+                seg_temporal: true,
+                seg_preskip: preskip,
+                seg_skip_mask: if preskip { 1 << 7 } else { 0 },
+                seg_last_active_segid: 7,
+                ..Default::default()
+            };
+            let mut cdf = crate::cdf::CdfContext::init_from_defaults(0, false);
+            let mut a = BlockContext::default();
+            let mut l = BlockContext::default();
+            make_dummy_recon!(_rf, recon);
+            recon.prev_segmap = Some(&[5; 64 * 64]);
+
+            // Independent arithmetic prefixes, retaining both neighbouring
+            // contexts and CDF updates. The top-right 8x8 uses IntraBC, then
+            // a fifth block below the 2x2 group skips its transform.
+            for (x, y) in [(0, 0), (2, 0), (0, 2), (2, 2), (0, 4)] {
+                let ibc = x == 2 && y == 0;
+                let skip = y == 4;
+                cdf.m.intra(0)[0] = 16384;
+                cdf.m.intrabc(0)[0] = 16384;
+                cdf.m.skip_txfm(0)[0] = 16384;
+                // Inter (1) or intra + IntraBC (01), then skip. Predicted (1)
+                // comes first for pre-skip or last for non-skipped post-skip.
+                let mut data = [0; 64];
+                let prefixes = match (ibc, skip) {
+                    (true, _) => [0x58, 0xa8],
+                    (_, true) => [0xe0, 0xf0],
+                    _ => [0xb0, 0xd0],
+                };
+                data[0] = prefixes[preskip as usize];
+                let b = decode_b(
+                    &fi,
+                    x,
+                    y,
+                    x,
+                    y,
+                    0,
+                    0,
+                    Pass::Entropy as u8,
+                    &mut a,
+                    &mut l,
+                    &mut MsacContext::new(&data, false),
+                    &mut cdf.m,
+                    &mut cdf.mv,
+                    &mut cdf.dmv,
+                    &mut recon,
+                    BlockSize::Bs8x8,
+                    BlockSize::Bs8x8,
+                )
+                .unwrap();
+                assert_eq!(
+                    (b.is_intra, b.intrabc, b.skip_txfm, b.seg_id),
+                    (ibc as u8, ibc as u8, skip as u8, 5)
+                );
+                let flag = (preskip || !skip) as u8;
+                assert_eq!(a.seg_pred[x as usize..][..2], [flag; 2]);
+                assert_eq!(l.seg_pred[y as usize..][..2], [flag; 2]);
+            }
+            // Contexts 0, 1 (left), 1 (above), 2 (both), then 1 only for pre-skip.
+            assert_eq!(
+                [0, 1, 2].map(|i| cdf.m.seg_pred(i)[1] & 0xff),
+                [1, 2 + preskip as u16, 1]
+            );
+        }
     }
 
     #[test]
