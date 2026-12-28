@@ -1,6 +1,8 @@
 #![cfg(feature = "block-map")]
 
-use rav2d::block_map::{BlockMap, BlockMapError, BlockReference, Prediction, Translation};
+use rav2d::block_map::{
+    BlockMap, BlockMapError, BlockReference, IntegerLuma, Prediction, Translation,
+};
 use rav2d::{Data, Decoder, Picture, Rav2dError, Settings};
 
 const SAMPLE: &[u8] = include_bytes!("data/cov-420-128x128.obu");
@@ -47,6 +49,7 @@ fn native_leaves_and_ranked_references() {
     let ibc = key.at(32, 0).unwrap();
     assert_eq!(ibc.prediction, Prediction::IntraBlockCopy);
     assert_eq!(ibc.references, [None; 2]);
+    assert_eq!(key.integer_luma_at(32, 0), None);
     assert!(std::ptr::eq(key.blocks(), key.clone().blocks()));
 
     let hidden = next(&mut d);
@@ -81,6 +84,7 @@ fn native_leaves_and_ranked_references() {
             .all(|r| r.unwrap().translation.is_none())
     );
     let tip = next(&mut d);
+    assert_eq!(tip.integer_luma_at(72, 120), None);
     let tip = tip.at(72, 120).unwrap();
     assert_eq!(tip.prediction, Prediction::Tip);
     assert_eq!(tip.references, [None; 2]);
@@ -219,13 +223,21 @@ fn no_map_for_deferred_or_redisplayed_pictures() {
 fn inferred_bru_leaves_are_distinct_from_a_whole_frame_copy() {
     let mut partial = decoder(include_bytes!("data/bru-tiles-10bit.obu"), 1, true);
     let mut inactive = decoder(include_bytes!("data/bru-inactive-10bit.obu"), 1, true);
-    for _ in 0..3 {
+    let key = partial.get_picture().unwrap();
+    assert_eq!(key.plane_row_u16(0, 0).unwrap()[32], 200);
+    for _ in 0..2 {
         partial.get_picture().unwrap();
+    }
+    for _ in 0..3 {
         inactive.get_picture().unwrap();
     }
-    let map = next(&mut partial);
+    let (output, map) = partial.get_picture_with_blocks(LIMIT).unwrap();
+    let map = map.unwrap();
     let leaf = map.at(192, 0).unwrap();
     assert_eq!((leaf.prediction, leaf.tile), (Prediction::BruCopy, 1));
+    assert_eq!(map.integer_luma_at(192, 0), None);
+    assert_eq!(map.integer_luma_at(32, 0).unwrap().at, (32, 0));
+    assert_eq!(output.plane_row_u16(0, 0).unwrap()[32], 200);
     assert_eq!(
         leaf.references[0],
         Some(BlockReference {
@@ -251,8 +263,65 @@ fn scaled_reference_keeps_the_native_motion_vector() {
     assert_eq!(resized.coded_width, 64);
     let reference = resized.at(0, 0).unwrap().references[0].unwrap();
     assert!(reference.scaled);
+    assert_eq!(resized.integer_luma_at(0, 0), None);
     assert_eq!(
         reference.translation,
         Some(Translation { dx_8: 0, dy_8: 0 })
     );
+}
+
+#[test]
+fn integer_luma_follows_signed_motion_and_reports_the_extended_edge() {
+    // AVM 1.0.0, POC 2. Slot zero still contains POC 0. Compare the two
+    // reconstructed planes as well as the independently decoded samples.
+    let data = include_bytes!("data/ras-unrestricted.obu");
+    for threads in [1, 4] {
+        let mut d = decoder(data, threads, true);
+        let key = d.get_picture().unwrap();
+        let filtered = next(&mut d);
+        assert!(filtered.at(24, 24).unwrap().skip_txfm);
+        assert_eq!(filtered.integer_luma_at(24, 24), None);
+        let (pic, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+        let map = map.unwrap();
+        assert_eq!(pic.frame_hdr.as_ref().unwrap().frame_offset, 2);
+        for ((x, y), at, extended_from, value) in [
+            ((4, 0), (0, 12), None, 74),
+            ((16, 48), (0, 48), Some((-2, 48)), 47),
+        ] {
+            let reference = map.at(x, y).unwrap().references[0].unwrap();
+            assert_eq!((reference.ref_idx, reference.slot), (0, 0));
+            let read = map.integer_luma_at(x, y).unwrap();
+            assert_eq!(read, IntegerLuma { at, extended_from });
+            let (u, v) = read.at;
+            assert_eq!(key.plane_row_u8(0, v as usize).unwrap()[u as usize], value);
+            assert_eq!(pic.plane_row_u8(0, y as usize).unwrap()[x as usize], value);
+        }
+        assert_eq!(map.integer_luma_at(64, 0), None);
+        assert_eq!(map.integer_luma_at(0, u32::MAX), None);
+    }
+}
+
+#[test]
+fn post_prediction_changes_exclude_even_coincident_samples() {
+    let mut d = decoder(include_bytes!("data/bru-groups.obu"), 1, true);
+    for _ in 0..3 {
+        d.get_picture().unwrap();
+    }
+    let source = d.get_picture().unwrap();
+    let (output, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    let map = map.unwrap();
+    // One 64x64 luma block, no residuals or loop filters. BAWP changes
+    // 560 samples while the other 3536 match by coincidence.
+    let leaf = map.at(192, 192).unwrap();
+    assert_eq!(leaf.prediction, Prediction::Inter);
+    assert!(leaf.skip_txfm);
+    assert_eq!(
+        leaf.references[0].unwrap().translation,
+        Some(Translation { dx_8: 0, dy_8: 0 })
+    );
+    for (x, before, after) in [(192, 95, 97), (220, 50, 50)] {
+        assert_eq!(source.plane_row_u8(0, 192).unwrap()[x], before);
+        assert_eq!(output.plane_row_u8(0, 192).unwrap()[x], after);
+        assert_eq!(map.integer_luma_at(x as u32, 192), None);
+    }
 }

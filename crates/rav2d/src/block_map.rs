@@ -19,6 +19,16 @@ pub struct Translation {
     pub dy_8: i32,
 }
 
+/// The source sample of a single-reference, integer-pel luma prediction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntegerLuma {
+    /// Coded reference coordinates. The decoded 8-aligned overhang belongs
+    /// to the reference even if it is unavailable in a cropped output.
+    pub at: (u32, u32),
+    /// Requested coordinates before edge extension, if extension was needed.
+    pub extended_from: Option<(i32, i32)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockReference {
     /// Index in this frame's local, ranked reference list.
@@ -122,6 +132,10 @@ impl fmt::Debug for BlockMap {
 
 const FIXED_BYTES: usize = size_of::<Storage>() + 2 * size_of::<usize>();
 const EMPTY: u32 = u32::MAX;
+// AV2 picture dimensions leave a spare bit in each 4x4 cell address.
+// Keep the evidence in the existing index, without growing public leaves.
+const PLAIN_LUMA: u32 = 1 << 31;
+const INDEX_MASK: u32 = !PLAIN_LUMA;
 
 impl BlockMap {
     /// Leaves in decode order, with no duplicate chroma or reconstruction pass.
@@ -131,13 +145,45 @@ impl BlockMap {
 
     /// Find the leaf containing a coded luma sample in constant time.
     pub fn at(&self, x: u32, y: u32) -> Option<&Block> {
+        self.entry(x, y).map(|(_, block)| block)
+    }
+
+    fn entry(&self, x: u32, y: u32) -> Option<(u32, &Block)> {
         if x >= self.coded_width || y >= self.coded_height {
             return None;
         }
         let index = (y as usize / 4)
             .checked_mul(self.storage.stride)?
             .checked_add(x as usize / 4)?;
-        self.blocks().get(*self.storage.cells.get(index)? as usize)
+        let address = *self.storage.cells.get(index)?;
+        Some((address, self.blocks().get((address & INDEX_MASK) as usize)?))
+    }
+
+    /// Return the single luma read at an 8- or 10-bit coded output position
+    /// when the decoder used unscaled translation without residuals, blending,
+    /// luma loop filters or output grain. The first reference of [`Self::at`]
+    /// identifies the local reference and its pre-refresh buffer slot.
+    /// No prediction is inferred from equal sample values.
+    pub fn integer_luma_at(&self, x: u32, y: u32) -> Option<IntegerLuma> {
+        let (address, block) = self.entry(x, y)?;
+        if address & PLAIN_LUMA == 0 {
+            return None;
+        }
+        let mv = block.references[0]?.translation?;
+        let (dx, mx) = crate::decode::unscaled_axis(x as i32, mv.dx_8, 0);
+        let (dy, my) = crate::decode::unscaled_axis(y as i32, mv.dy_8, 0);
+        if mx != 0 || my != 0 {
+            return None;
+        }
+        // The index spans exactly fc.bw * fc.bh, including padding.
+        let width = self.storage.stride;
+        let height = self.storage.cells.len() / width;
+        let u = crate::decode::emulated_axis(dx, 4 * width) as u32;
+        let v = crate::decode::emulated_axis(dy, 4 * height) as u32;
+        Some(IntegerLuma {
+            at: (u, v),
+            extended_from: ((u as i32, v as i32) != (dx, dy)).then_some((dx, dy)),
+        })
     }
 
     /// Shared allocation in bytes, including both vector capacities and Arc
@@ -161,11 +207,21 @@ struct Builder {
     max_blocks: usize,
     global_warp: [u8; REFS_PER_FRAME],
     scaled: [bool; REFS_PER_FRAME],
+    unfiltered_luma: bool,
+    plain_luma: bool,
 }
 
 impl Capture {
-    pub(crate) fn new(fc: &FrameContext, max_bytes: usize) -> Self {
-        Self(Builder::new(fc, max_bytes))
+    pub(crate) fn new(fc: &FrameContext, max_bytes: usize, grain: bool) -> Self {
+        Self(Builder::new(fc, max_bytes, grain))
+    }
+
+    /// Only the actual single-reference MC branch can mark a leaf. Split
+    /// reconstruction units share the same leaf's mode, reference and MV.
+    pub(crate) fn plain_luma(&mut self) {
+        if let Ok(builder) = &mut self.0 {
+            builder.plain_luma = true;
+        }
     }
 
     /// Never propagate an observation failure into the decoder. Discard even a
@@ -226,7 +282,7 @@ impl Capture {
 }
 
 impl Builder {
-    fn new(fc: &FrameContext, max_bytes: usize) -> Result<Self, BlockMapError> {
+    fn new(fc: &FrameContext, max_bytes: usize, grain: bool) -> Result<Self, BlockMapError> {
         use BlockMapError::{BudgetExceeded, Inconsistent};
 
         let (cols, rows) = (fc.bw, fc.bh);
@@ -236,19 +292,23 @@ impl Builder {
         let stride = cols as usize;
         let count = stride.checked_mul(rows as usize).ok_or(BudgetExceeded)?;
         let bytes = max_bytes.saturating_sub(FIXED_BYTES);
-        if count > (bytes.saturating_sub(size_of::<Block>()) / size_of::<u32>()) {
+        // At most one leaf per cell. Reserve INDEX_MASK itself so even
+        // the largest tagged address remains distinct from EMPTY.
+        if count > INDEX_MASK as usize
+            || count > (bytes.saturating_sub(size_of::<Block>()) / size_of::<u32>())
+        {
             return Err(BudgetExceeded);
         }
         let mut cells = Vec::new();
         cells.try_reserve_exact(count).map_err(|_| BudgetExceeded)?;
         let max_blocks = (bytes.saturating_sub(cells.capacity() * size_of::<u32>())
             / size_of::<Block>())
-        .min(count)
-        .min(EMPTY as usize);
+        .min(count);
         if max_blocks == 0 {
             return Err(BudgetExceeded);
         }
         cells.resize(count, EMPTY);
+        let header = &fc.frame_hdr;
         Ok(Self {
             storage: Storage {
                 stride,
@@ -258,6 +318,14 @@ impl Builder {
             max_blocks,
             global_warp: fc.gmv_warp_allowed,
             scaled: std::array::from_fn(|i| fc.svc[i].iter().any(|axis| axis.scale != 0)),
+            // §§7.17–7.21. Conservatively require each luma stage off.
+            unfiltered_luma: matches!(fc.cur_pic.p.bpc, 8 | 10)
+                && !grain
+                && header.deblock.level_y == [0; 2]
+                && header.cdef.enabled == 0
+                && header.ccso.p[0].enabled == 0
+                && crate::decode::compute_restore_planes(header) & 1 == 0,
+            plain_luma: false,
         })
     }
 
@@ -289,6 +357,15 @@ impl Builder {
             }
         }
 
+        let plain = std::mem::take(&mut self.plain_luma)
+            && self.unfiltered_luma
+            && block.skip_txfm
+            && block.prediction == Prediction::Inter
+            && matches!(
+                block.references,
+                [Some(BlockReference { scaled: false, .. }), None]
+            );
+        let address = index as u32 | if plain { PLAIN_LUMA } else { 0 };
         // Retain the actual leaf dimensions, clipping only the 4x4 lookup grid.
         let end = (col + block.width as usize / 4).min(*stride);
         for y in row..(row + block.height as usize / 4).min(rows) {
@@ -297,7 +374,7 @@ impl Builder {
             if span.iter().any(|&v| v != EMPTY) {
                 return Err(Inconsistent);
             }
-            span.fill(index as u32);
+            span.fill(address);
         }
         blocks.push(block);
         Ok(())

@@ -4768,7 +4768,8 @@ fn reconstruct_and_store(
             && (frame_hdr.show_immediate != 0 || c.output_invisible_frames)
             && frame_hdr.tip.frame_mode != 2
         {
-            fc.block_capture = Some(crate::block_map::Capture::new(&fc, limit));
+            let grain = c.apply_grain && picture_has_grain(&fc.cur_pic);
+            fc.block_capture = Some(crate::block_map::Capture::new(&fc, limit, grain));
         }
         decode_frame(&mut fc, n_tc, n_passes, in_cdf_ref.as_ref(), qcat)
             .map_err(|_| Rav2dError::InvalidData)?;
@@ -9872,6 +9873,19 @@ fn bawp_plane<BD: crate::pixel::BitDepth>(
     );
 }
 
+/// §§7.13.3.17–18. Split the signed MV into whole component samples and
+/// a non-negative phase, preserving the native eighth-luma-sample units.
+#[inline]
+pub(crate) fn unscaled_axis(origin: i32, mv: i32, subsampled: i32) -> (i32, i32) {
+    let shift = 3 + subsampled;
+    (origin + (mv >> shift), mv & ((1 << shift) - 1))
+}
+
+#[inline]
+pub(crate) fn emulated_axis(position: i32, extent: usize) -> usize {
+    (position.max(0) as usize).min(extent.saturating_sub(1))
+}
+
 /// Motion-compensate one plane of a single reference into `dst` (8bpc), mirroring
 /// the unscaled branch of `mc()` (recon_tmpl.c:1569-1610). `mvx`/`mvy` are the
 /// block MV (1/8-pel luma units). Uses the proper separable 8-tap / bilinear
@@ -9941,10 +9955,8 @@ fn inter_mc_plane_8bpc<BD: crate::pixel::BitDepth>(
     let right = cur_bw * 4 >> plss_hor;
     let bottom = cur_bh * 4 >> plss_ver;
 
-    let mx = mvx & (15 >> (plss_hor == 0) as i32);
-    let my = mvy & (15 >> (plss_ver == 0) as i32);
-    let dx = bx * h_mul + (mvx >> (3 + plss_hor));
-    let dy = by * v_mul + (mvy >> (3 + plss_ver));
+    let (dx, mx) = unscaled_axis(bx * h_mul, mvx, plss_hor);
+    let (dy, my) = unscaled_axis(by * v_mul, mvy, plss_ver);
 
     // dav2d mc(): an unscaled reference is clipped to the current frame's
     // 8-aligned extent (`f->bw * 4`, `f->bh * 4`), not to its visible size, so
@@ -11067,11 +11079,11 @@ fn inter_emu_edge_8bpc<BD: crate::pixel::BitDepth>(
     y: i32,
 ) {
     for dy in 0..bh {
-        let ay = ((y + dy as i32).max(0) as usize).min(ih.saturating_sub(1));
+        let ay = emulated_axis(y + dy as i32, ih);
         let drow = dy * dst_stride;
         let srow = ay * src_stride;
         for dx in 0..bw {
-            let ax = ((x + dx as i32).max(0) as usize).min(iw.saturating_sub(1));
+            let ax = emulated_axis(x + dx as i32, iw);
             dst[drow + dx] = src.get(srow + ax).copied().unwrap_or_default();
         }
     }
@@ -15269,6 +15281,18 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
             // SAFETY: split the recon borrow — iiblend needs &mut recon for the
             // edge/masks while writing dst_y; pass dst_y through recon directly.
             iiblend_luma_8bpc(recon, &b, dst_off_y, y_stride, bw4, bh4, by, bx, bs, fi);
+        } else {
+            // No BAWP or inter-intra blend followed MC. In two-pass mode
+            // only the first traversal commits leaves to the observation.
+            #[cfg(feature = "block-map")]
+            if let Some((capture, _)) = &mut recon.capture
+                && !warp_block
+                && motion_mode == MotionMode::Translation as u8
+                && refp.data[0].is_some()
+                && recon.coef_source != CoefSource::Consume
+            {
+                capture.plain_luma();
+            }
         }
 
         // Luma residual: walk b.tx_part geometry (same tp[] as intra,
