@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 mod sample;
 pub use crate::headers::FilterMode;
-pub use sample::{CompoundBlend, PreparedSample, SamplePlan, SampleTap, ScaledGrid};
+pub use sample::{
+    CompoundBlend, CompoundSample, PreparedSample, SamplePlan, SampleTap, ScaledGrid,
+};
 
 /// A native block motion vector in eighths of a luma sample. A scaled
 /// reference additionally requires coordinate scaling during prediction.
@@ -33,7 +35,8 @@ pub struct BlockReference {
     /// The reference has a different coded extent. In this case the raw
     /// vector alone does not give the displacement between picture grids.
     pub scaled: bool,
-    /// Omitted for warp, wedge/difference masks and subblock refinement.
+    /// Omitted for warp, wedge and subblock refinement. A masked leaf
+    /// reports translations only for a traceable luma difference mask.
     pub translation: Option<Translation>,
 }
 
@@ -76,9 +79,10 @@ pub struct Block {
     pub interpolation_filter: Option<FilterMode>,
     /// Local inter references only. Neither IBC nor TIP names a normal slot.
     pub references: [Option<BlockReference>; 2],
-    // Effective signed first weight for compound MC, including skip_mode
-    // inheritance. Only expose it through the per-plane eligibility check.
-    cwp_weight: i8,
+    // Inter: effective signed first CWP weight, including skip inheritance.
+    // Masked: mask_sign for observed difference MC. The actual mask is
+    // sample-dependent. Share this byte to keep the leaf budget unchanged.
+    blend_parameter: i8,
 }
 
 // Keep the filter and weight in existing padding, including on 32-bit targets.
@@ -194,17 +198,17 @@ impl BlockMap {
         Some((block, plan))
     }
 
-    /// Two translations with plain averaging or signed CWP (§7.13.3.14).
-    /// Either reference can be scaled. An implicit border mask requires
-    /// two unscaled references. The plane, filtering and residual checks
-    /// as [Self::sample_at] apply. Prepare both inputs, including one with
-    /// zero weight, before combining. Excludes wedge and difference masks,
-    /// refinement and split prediction units.
+    /// Two translations with averaging, signed CWP or a luma difference
+    /// mask (§§7.13.3.14, 7.13.3.28). Either reference can be scaled.
+    /// An implicit border mask requires two unscaled references. The same
+    /// plane, filtering and residual checks as [Self::sample_at] apply.
+    /// Prepare both inputs before combining, even for a zero weight.
+    /// Excludes wedge, refinement and split prediction units.
     pub fn compound_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, [SamplePlan; 2])> {
         let (block, mut first, masked) = self.input_at(plane, x, y, Some(0))?;
         let (_, mut second, _) = self.input_at(plane, x, y, Some(1))?;
         if masked {
-            if block.cwp_weight != crate::decode::CWP_EQUAL
+            if block.blend_parameter != crate::decode::CWP_EQUAL
                 || first.scaled_grid().is_some()
                 || second.scaled_grid().is_some()
             {
@@ -238,7 +242,10 @@ impl BlockMap {
         };
         let (address, block) = self.entry(x.checked_mul(1 << sx)?, y.checked_mul(1 << sy)?)?;
         let masked = address & mask != 0;
-        if (address & plain != 0) == masked || leg.is_some() != block.references[1].is_some() {
+        if (address & plain != 0) == masked
+            || leg.is_some() != block.references[1].is_some()
+            || (block.prediction == Prediction::Masked && (plane != 0 || masked || leg.is_none()))
+        {
             return None;
         }
         let plan = SamplePlan::new(self, block, [x, y], [sx, sy], leg)?;
@@ -327,7 +334,7 @@ impl Capture {
             inter_mode: compound_mode,
             interpolation_filter: None,
             references: [None; 2],
-            cwp_weight: crate::decode::CWP_EQUAL,
+            blend_parameter: crate::decode::CWP_EQUAL,
         };
         let result = block
             .read_prediction(seq, frame, b, bru_copy, builder)
@@ -458,7 +465,7 @@ impl Builder {
 
         let translation = std::mem::take(&mut self.translation);
         let eligible = block.skip_txfm
-            && block.prediction == Prediction::Inter
+            && matches!(block.prediction, Prediction::Inter | Prediction::Masked)
             && match block.references {
                 [Some(BlockReference { scaled: false, .. }), None] => true,
                 [Some(_), _] => {
@@ -561,16 +568,25 @@ impl Block {
         } else {
             Inter
         };
-        if self.prediction == Inter {
+        let difference = self.prediction == Masked
+            && inter.comp_type == CompInterType::Seg as u8
+            && builder.translation == PLAIN_LUMA
+            && builder.sampling.unfiltered & 1 != 0
+            && self.skip_txfm
+            && self.references[1].is_some()
+            && self.width.max(self.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
+        if self.prediction == Inter || difference {
             use FilterMode::*;
-            if self.references[1].is_some() {
-                self.cwp_weight = inter.cwp_idx;
+            if difference {
+                self.blend_parameter = inter.mask_sign as i8;
+            } else if self.references[1].is_some() {
+                self.blend_parameter = inter.cwp_idx;
             }
             self.interpolation_filter = [Regular8Tap, Smooth8Tap, Sharp8Tap, Bilinear]
                 .get(inter.filter as usize)
                 .copied();
         }
-        if matches!(self.prediction, Inter | InterIntra | BruCopy) {
+        if matches!(self.prediction, Inter | InterIntra | BruCopy) || difference {
             for (i, reference) in self.references.iter_mut().enumerate() {
                 if let Some(r) = reference {
                     // SAFETY: both views of Mv have the same initialized bits.

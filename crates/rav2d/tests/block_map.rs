@@ -333,7 +333,7 @@ fn scaled_grid_uses_the_original_block_start_and_the_padded_reference() {
     ] {
         let (block, plan) = map.sample_at(plane, x, y).unwrap();
         assert!(block.references[0].unwrap().scaled);
-        assert_eq!(plan.compound_input(), None);
+        assert_eq!(plan.ref_list(), None);
         assert!(map.compound_at(plane, x, y).is_none());
         let grid = plan.scaled_grid().unwrap();
         assert_eq!(grid.reference_size, [43, 37]);
@@ -571,12 +571,8 @@ fn implicit_mask_uses_the_unextended_source_start_on_each_plane() {
             assert_eq!(leaf.references.map(|r| r.unwrap().slot), [0, 1]);
             assert_eq!(plans.map(|p| p.phase()), [[3, 6], [3, 0]]);
             let [a, b] = [0, 1].map(|i| {
-                let weight = [first, 2 - first][i];
                 let plan = plans[i];
-                assert_eq!(
-                    plan.compound_input(),
-                    Some((i as u8, CompoundBlend::ImplicitMask { weight }))
-                );
+                assert_eq!(plan.ref_list(), Some(i as u8));
                 assert_eq!(plan.prepare(|_| None), None);
                 let mut reads = 0;
                 let value = plan
@@ -596,7 +592,12 @@ fn implicit_mask_uses_the_unextended_source_start_on_each_plane() {
                 assert_eq!(a.combine(prev), None);
             }
             previous = Some(b);
-            assert_eq!(a.combine(b), Some(expected));
+            let sample = a.combine(b).unwrap();
+            assert_eq!(sample.value, expected);
+            assert_eq!(
+                sample.inputs,
+                [first, 2 - first].map(|weight| CompoundBlend::ImplicitMask { weight })
+            );
             assert_eq!(
                 picture.plane_row_u16(1, y as usize).unwrap()[x as usize],
                 expected
@@ -630,11 +631,7 @@ fn explicit_and_inherited_cwp_keep_their_signed_weights_and_precision() {
             assert_eq!(map.compound_at(0, 2 * x, 2 * y), None);
             let [a, b] = [0, 1].map(|i| {
                 let plan = plans[i];
-                let weight = [weight, 16 - weight][i];
-                assert_eq!(
-                    plan.compound_input(),
-                    Some((i as u8, CompoundBlend::Cwp { weight, inherited }))
-                );
+                assert_eq!(plan.ref_list(), Some(i as u8));
                 let src: &Picture = &refs[[0, second][i]];
                 let prepared = plan
                     .prepare(|tap| {
@@ -653,7 +650,12 @@ fn explicit_and_inherited_cwp_keep_their_signed_weights_and_precision() {
                 assert_eq!(a.combine(prev), None);
             }
             previous = Some(((weight, inherited), b));
-            assert_eq!(a.combine(b), Some(expected));
+            let sample = a.combine(b).unwrap();
+            assert_eq!(sample.value, expected);
+            assert_eq!(
+                sample.inputs,
+                [weight, 16 - weight].map(|weight| CompoundBlend::Cwp { weight, inherited })
+            );
             assert_eq!(
                 u16::from(picture.plane_row_u8(1, y as usize).unwrap()[x as usize]),
                 expected
@@ -719,15 +721,7 @@ fn scaled_compound_preserves_each_grid_and_the_joint_rounding() {
                     assert_eq!(grid.current_size, [map.coded_width, map.coded_height]);
                     assert_eq!(grid.reference_size, [source.p.w as u32, source.p.h as u32]);
                     assert_eq!(grid.step_1024, [steps[i]; 2]);
-                    let weight = if blend == cwp && i == 1 {
-                        CompoundBlend::Cwp {
-                            weight: 4,
-                            inherited: false,
-                        }
-                    } else {
-                        blend
-                    };
-                    assert_eq!(plan.compound_input(), Some((i as u8, weight)));
+                    assert_eq!(plan.ref_list(), Some(i as u8));
                     let mut reads = 0;
                     let sample = plan
                         .prepare(|tap| {
@@ -747,7 +741,17 @@ fn scaled_compound_preserves_each_grid_and_the_joint_rounding() {
                     assert_eq!(sample.interpolated(), values[i]);
                     sample
                 });
-                assert_eq!(a.combine(b), Some(expected));
+                let sample = a.combine(b).unwrap();
+                let second = if blend == cwp {
+                    CompoundBlend::Cwp {
+                        weight: 4,
+                        inherited: false,
+                    }
+                } else {
+                    blend
+                };
+                assert_eq!(sample.value, expected);
+                assert_eq!(sample.inputs, [blend, second]);
                 assert_eq!(
                     picture.plane_row_u16(plane, y as usize).unwrap()[x as usize],
                     expected
@@ -776,6 +780,85 @@ fn scaled_compound_preserves_each_grid_and_the_joint_rounding() {
                     .is_none()
                 );
                 assert!(missing.unwrap().weights.contains(&0));
+            }
+            refs.push(picture);
+        }
+    }
+}
+
+#[test]
+fn luma_difference_mask_uses_both_unrounded_inputs() {
+    // AVM 1.0.0. Same integer texture and encoder settings as
+    // scaled_compound_preserves_each_grid_and_the_joint_rounding, with
+    // amplitudes [-4,-2,-1,1,4], --enable-cwp=0 --enable-diff-wtd-comp=1
+    // --enable-masked-comp=1. avmdec raw 10-bit output SHA-256:
+    // 0a3eeb6150a59bbc6d5a81221d0a6220948bf38dd36314ab32f29e812cdd79d5
+    let data = include_bytes!("data/difference-grid-10.obu");
+    for threads in [1, 4] {
+        let mut d = decoder(data, threads, true);
+        let mut refs = vec![d.get_picture().unwrap(), d.get_picture().unwrap()];
+        for (inverted, slots, samples) in [
+            (
+                false,
+                [0, 1],
+                [
+                    (0, 0, [4226, 7845], 41, 345),
+                    (6, 0, [9550, 9180], 38, 587),
+                    // Rounding the two inputs first would produce weight 40.
+                    (30, 1, [9492, 7477], 39, 544),
+                ],
+            ),
+            (
+                true,
+                [0, 2],
+                [
+                    (0, 0, [4363, 5661], 25, 322),
+                    (15, 0, [8589, 8794], 26, 544),
+                    (19, 1, [4963, 5946], 26, 347),
+                ],
+            ),
+        ] {
+            let (picture, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+            let map = map.unwrap();
+            assert!(map.retained_bytes() <= LIMIT);
+            for (x, y, values, first, expected) in samples {
+                let (block, plans) = map.compound_at(0, x, y).unwrap();
+                assert_eq!(block.prediction, Prediction::Masked);
+                assert_eq!(block.references.map(|r| r.unwrap().slot), slots);
+                assert_eq!(map.sample_at(0, x, y), None);
+                for plane in [1, 2] {
+                    assert_eq!(map.compound_at(plane, x / 2, y / 2), None);
+                }
+                let [a, b] = [0, 1].map(|i| {
+                    let plan = plans[i];
+                    assert_eq!(plan.ref_list(), Some(i as u8));
+                    assert!(plan.scaled_grid().is_some());
+                    let source = &refs[usize::from(slots[i])];
+                    let mut reads = 0;
+                    let sample = plan
+                        .prepare(|tap| {
+                            reads += 1;
+                            source
+                                .plane_row_u16(0, tap.at.1 as usize)?
+                                .get(tap.at.0 as usize)
+                                .copied()
+                        })
+                        .unwrap();
+                    assert_eq!(reads, 64);
+                    assert_eq!(sample.interpolated(), values[i]);
+                    sample
+                });
+                let result = a.combine(b).unwrap();
+                assert_eq!(
+                    result.inputs,
+                    [first, 64 - first]
+                        .map(|weight| CompoundBlend::DifferenceMask { weight, inverted })
+                );
+                assert_eq!(result.value, expected);
+                assert_eq!(
+                    picture.plane_row_u16(0, y as usize).unwrap()[x as usize],
+                    expected
+                );
             }
             refs.push(picture);
         }
@@ -875,10 +958,7 @@ fn average_preserves_both_unrounded_inputs_and_their_own_plane_decisions() {
             assert_eq!(map.sample_at(plane, x, y), None);
             assert_eq!(block.references.map(|r| r.unwrap().slot), slots);
             assert_eq!(plans.map(|p| p.phase()), phases);
-            assert_eq!(
-                plans.map(|p| p.compound_input()),
-                [0, 1].map(|i| Some((i, CompoundBlend::EqualAverage)))
-            );
+            assert_eq!(plans.map(|p| p.ref_list()), [Some(0), Some(1)]);
             if stream == hbd || (stream == aspect && target == 5) {
                 // The same leaf cannot be traced on filtered Y or Cr.
                 assert_eq!(map.compound_at(0, 2 * x, 2 * y), None);
@@ -916,7 +996,9 @@ fn average_preserves_both_unrounded_inputs_and_their_own_plane_decisions() {
             });
             assert_eq!(a.combine(a), None);
             assert_eq!(b.combine(a), None);
-            assert_eq!(a.combine(b), Some(expected));
+            let output = a.combine(b).unwrap();
+            assert_eq!(output.value, expected);
+            assert_eq!(output.inputs, [CompoundBlend::EqualAverage; 2]);
             assert_eq!(sample(&picture, x as usize, y as usize), Some(expected));
             let [r0, r1] = values.map(|v| (v + 8) >> 4);
             assert_eq!((r0 + r1 + 1) >> 1, i32::from(expected) + 1);

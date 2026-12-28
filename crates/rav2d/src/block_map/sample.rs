@@ -1,6 +1,6 @@
 //! Per-sample evidence for translational prediction (§§7.13.3.16–18).
 
-use super::{Block, BlockMap, FilterMode};
+use super::{Block, BlockMap, FilterMode, Prediction};
 use crate::decode::{self, CWP_EQUAL, CWP_WEIGHTING_FACTOR, emulated_axis};
 use crate::mc;
 use crate::pixel::{BitDepth, BitDepth8, BitDepth16, Pixel};
@@ -26,12 +26,35 @@ pub enum CompoundBlend {
     ImplicitMask {
         weight: u8,
     },
+    /// Luma difference mask (§7.13.3.28), weight in sixty-fourths.
+    /// Both predictors determine the mask, even when one weight is zero.
+    /// Both inputs report the same inversion flag (mask_type).
+    DifferenceMask {
+        weight: u8,
+        inverted: bool,
+    },
     /// Signed weight of this input in sixteenths. In skip mode the
     /// selected motion candidate supplies the weight instead of cwp_idx.
     Cwp {
         weight: i8,
         inherited: bool,
     },
+}
+
+/// The effective weights are known only after both inputs are prepared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompoundSample {
+    pub value: u16,
+    /// Per-input blend in reference order.
+    pub inputs: [CompoundBlend; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlendPlan {
+    EqualAverage,
+    ImplicitMask { first: u8 },
+    Cwp { first: i8, inherited: bool },
+    DifferenceMask { inverted: bool },
 }
 
 /// Scaled translation (§7.13.3.17). Sizes of pictures are unpadded luma
@@ -54,8 +77,7 @@ pub struct ScaledGrid {
 pub struct SamplePlan {
     bit_depth: u8,
     leg: Option<u8>,
-    // The first input's effective blend is identical on both plans.
-    first_blend: CompoundBlend,
+    blend: BlendPlan,
     origin: [i32; 2],
     phase: [u8; 2],
     extent: [usize; 2],
@@ -141,23 +163,26 @@ impl SamplePlan {
                 mc::get_v_filter(i32::from(phase[1]), mode as i32, h as usize),
             ],
         };
-        let first_blend = if leg.is_some() && block.cwp_weight != CWP_EQUAL {
-            let weight = block.cwp_weight;
-            if !CWP_WEIGHTING_FACTOR.iter().any(|row| row.contains(&weight)) {
-                return None;
+        let blend = match (block.prediction, block.blend_parameter) {
+            (Prediction::Masked, sign @ (0 | 1)) => BlendPlan::DifferenceMask {
+                inverted: sign != 0,
+            },
+            (Prediction::Inter, CWP_EQUAL) => BlendPlan::EqualAverage,
+            (Prediction::Inter, first)
+                if leg.is_some() && CWP_WEIGHTING_FACTOR.iter().any(|row| row.contains(&first)) =>
+            {
+                BlendPlan::Cwp {
+                    first,
+                    inherited: block.skip_mode,
+                }
             }
-            CompoundBlend::Cwp {
-                weight,
-                inherited: block.skip_mode,
-            }
-        } else {
-            CompoundBlend::EqualAverage
+            _ => return None,
         };
         Some(Self {
             bit_depth: map.sampling.bit_depth,
             scaled,
             leg,
-            first_blend,
+            blend,
             origin,
             phase,
             extent,
@@ -178,20 +203,9 @@ impl SamplePlan {
         self.scaled
     }
 
-    /// Reference order (0 or 1) and effective blend, None for a single prediction.
-    pub fn compound_input(&self) -> Option<(u8, CompoundBlend)> {
-        let leg = self.leg?;
-        let blend = match (leg, self.first_blend) {
-            (1, CompoundBlend::ImplicitMask { weight }) => {
-                CompoundBlend::ImplicitMask { weight: 2 - weight }
-            }
-            (1, CompoundBlend::Cwp { weight, inherited }) => CompoundBlend::Cwp {
-                weight: 16 - weight,
-                inherited,
-            },
-            (_, blend) => blend,
-        };
-        Some((leg, blend))
+    /// Reference order (0 or 1), None for a single prediction.
+    pub fn ref_list(&self) -> Option<u8> {
+        self.leg
     }
 
     pub(super) fn apply_implicit_mask(&mut self, other: &mut Self) {
@@ -211,10 +225,10 @@ impl SamplePlan {
             width,
             height,
         );
-        self.first_blend = CompoundBlend::ImplicitMask {
-            weight: mask[0] / 32,
+        self.blend = BlendPlan::ImplicitMask {
+            first: mask[0] / 32,
         };
-        other.first_blend = self.first_blend;
+        other.blend = self.blend;
     }
 
     /// Horizontal and vertical phases in sixteenths of a component sample.
@@ -455,7 +469,7 @@ impl SamplePlan {
             fractional_bits: mc::intermediate_bits(bd) as u8,
             bit_depth: self.bit_depth,
             leg,
-            first_blend: self.first_blend,
+            blend: self.blend,
         })
     }
 }
@@ -467,7 +481,7 @@ pub struct PreparedSample {
     fractional_bits: u8,
     bit_depth: u8,
     leg: u8,
-    first_blend: CompoundBlend,
+    blend: BlendPlan,
 }
 
 impl PreparedSample {
@@ -482,10 +496,10 @@ impl PreparedSample {
     }
 
     /// Supply both prepared inputs of the same sample in reference order.
-    pub fn combine(self, other: Self) -> Option<u16> {
+    pub fn combine(self, other: Self) -> Option<CompoundSample> {
         if (self.leg, other.leg) != (0, 1)
             || self.bit_depth != other.bit_depth
-            || self.first_blend != other.first_blend
+            || self.blend != other.blend
         {
             return None;
         }
@@ -496,20 +510,50 @@ impl PreparedSample {
         }
     }
 
-    fn combine_with<BD: BitDepth>(self, bd: BD, other: Self) -> Option<u16> {
+    fn combine_with<BD: BitDepth>(self, bd: BD, other: Self) -> Option<CompoundSample> {
         let mut dst = [BD::Pixel::default()];
         let raw = |p: Self| i16::try_from(p.interpolated - mc::prep_bias(bd)).ok();
         let (a, b) = ([raw(self)?], [raw(other)?]);
-        match self.first_blend {
-            CompoundBlend::ImplicitMask { weight } => {
-                mc::mask_fn(bd, &mut dst, 1, &a, &b, 1, 1, &[weight * 32])
+        let inputs = match self.blend {
+            BlendPlan::ImplicitMask { first } => {
+                mc::mask_fn(bd, &mut dst, 1, &a, &b, 1, 1, &[first * 32]);
+                [first, 2 - first].map(|weight| CompoundBlend::ImplicitMask { weight })
             }
-            CompoundBlend::Cwp { weight, .. } => {
-                mc::w_avg(bd, &mut dst, 1, &a, &b, 1, 1, i32::from(weight))
+            BlendPlan::Cwp { first, inherited } => {
+                mc::w_avg(bd, &mut dst, 1, &a, &b, 1, 1, i32::from(first));
+                [first, 16 - first].map(|weight| CompoundBlend::Cwp { weight, inherited })
             }
-            CompoundBlend::EqualAverage => mc::avg(bd, &mut dst, 1, &a, &b, 1, 1),
-        }
-        Some(dst[0].as_u16())
+            BlendPlan::EqualAverage => {
+                mc::avg(bd, &mut dst, 1, &a, &b, 1, 1);
+                [CompoundBlend::EqualAverage; 2]
+            }
+            BlendPlan::DifferenceMask { inverted } => {
+                // Match the luma MC input order. Ask for the individual
+                // mask before any chroma subsampling, even on 4:2:0.
+                let (x, y) = if inverted { (&b, &a) } else { (&a, &b) };
+                let mut mask = [0];
+                mc::w_mask(
+                    bd,
+                    &mut dst,
+                    1,
+                    x,
+                    y,
+                    1,
+                    1,
+                    &mut mask,
+                    1,
+                    i32::from(inverted),
+                    false,
+                    false,
+                );
+                let first = if inverted { 64 - mask[0] } else { mask[0] };
+                [first, 64 - first].map(|weight| CompoundBlend::DifferenceMask { weight, inverted })
+            }
+        };
+        Some(CompoundSample {
+            value: dst[0].as_u16(),
+            inputs,
+        })
     }
 }
 
@@ -546,8 +590,8 @@ fn signed_cwp_extrapolates_before_clipping() {
             leg,
             interpolated: value << 4,
             fractional_bits: 4,
-            first_blend: CompoundBlend::Cwp {
-                weight,
+            blend: BlendPlan::Cwp {
+                first: weight,
                 inherited: false,
             },
         };
@@ -556,9 +600,63 @@ fn signed_cwp_extrapolates_before_clipping() {
             let b = sample(1, -4, y);
             let c = sample(0, 20, y);
             let d = sample(1, 20, x);
-            assert_eq!(a.combine(b), Some(expected as u16));
-            assert_eq!(c.combine(d), a.combine(b));
+            assert_eq!(a.combine(b).unwrap().value, expected as u16);
+            assert_eq!(c.combine(d).unwrap().value, a.combine(b).unwrap().value);
             assert_eq!(a.combine(d), None);
+        }
+    }
+}
+
+#[test]
+fn saturated_difference_mask_still_reads_both_predictors() {
+    let mode = FilterMode::Sharp8Tap;
+    for bit_depth in [8, 10] {
+        let max = (1 << bit_depth) - 1;
+        let pair = |inverted| {
+            [0, 1].map(|leg| {
+                let plan = SamplePlan {
+                    bit_depth,
+                    scaled: None,
+                    leg: Some(leg),
+                    blend: BlendPlan::DifferenceMask { inverted },
+                    origin: [3, 0],
+                    phase: [8, 0],
+                    extent: [8, 8],
+                    filter: Some(mode),
+                    taps: [mc::get_h_filter(8, mode as i32, 8), None],
+                };
+                // Opposite high-contrast patterns overshoot the pixel
+                // range in both directions before the final clipping.
+                assert_eq!(plan.prepare(|tap| (tap.at.0 != 7).then_some(max)), None);
+                let mut reads = 0;
+                let prepared = plan
+                    .prepare(|tap| {
+                        reads += 1;
+                        Some(if (tap.weights[0] > 0) == (leg == 0) {
+                            max
+                        } else {
+                            0
+                        })
+                    })
+                    .unwrap();
+                assert_eq!(reads, 8);
+                prepared
+            })
+        };
+        let [a, b] = pair(false);
+        let [c, d] = pair(true);
+        assert!(a.interpolated() > i32::from(max) << 4 && b.interpolated() < 0);
+        assert_eq!(a.combine(d), None);
+        for (sample, inverted, first, value) in
+            [(a.combine(b), false, 64, max), (c.combine(d), true, 0, 0)]
+        {
+            let sample = sample.unwrap();
+            assert_eq!(sample.value, value);
+            assert_eq!(
+                sample.inputs,
+                [first, 64 - first]
+                    .map(|weight| CompoundBlend::DifferenceMask { weight, inverted })
+            );
         }
     }
 }
@@ -577,7 +675,7 @@ fn scaled_bilinear_loads_the_full_window_including_zero_phase() {
                 step_1024: [688, 677],
             }),
             leg: None,
-            first_blend: CompoundBlend::EqualAverage,
+            blend: BlendPlan::EqualAverage,
             origin: [0, 0],
             phase,
             extent: [48, 40],
@@ -627,7 +725,7 @@ fn bilinear_reads_only_two_positions_per_fractional_axis() {
             bit_depth: 10,
             scaled: None,
             leg: None,
-            first_blend: CompoundBlend::EqualAverage,
+            blend: BlendPlan::EqualAverage,
             origin: [0, 0],
             phase,
             extent: [2, 2],

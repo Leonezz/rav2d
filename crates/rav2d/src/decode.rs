@@ -12412,13 +12412,15 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
     }
 
     #[cfg(feature = "block-map")]
-    let trace_compound = recon.capture.is_some()
+    let trace_translation = recon.capture.is_some()
         && !is_opfl
         && warp_use == [false; 2]
         && motion_mode == MotionMode::Translation as u8
-        && comp_type == crate::levels::CompInterType::Avg as u8
-        && (cwp_idx == i32::from(CWP_EQUAL) || recon.seq_hdr.cwp)
         && recon.coef_source != CoefSource::Consume;
+    #[cfg(feature = "block-map")]
+    let trace_compound = trace_translation
+        && comp_type == crate::levels::CompInterType::Avg as u8
+        && (cwp_idx == i32::from(CWP_EQUAL) || recon.seq_hdr.cwp);
 
     // ---- luma ----
     if has_luma {
@@ -12538,6 +12540,15 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     ss_hor != 0,
                     ss_ver != 0,
                 );
+                // The luma sample derives its mask from these two
+                // predictions. Chroma reuses a separate luma footprint.
+                #[cfg(feature = "block-map")]
+                if trace_translation
+                    && let Some((capture, _)) = &mut recon.capture
+                    && refp.iter().all(|p| p.data[0].is_some())
+                {
+                    capture.translation_luma(false);
+                }
             }
             _ => {
                 // AVG (or implicit mask / CWP weighted)
