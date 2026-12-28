@@ -276,6 +276,8 @@ pub struct FrameContext {
     pub root_bs: BlockSize,
 
     pub frame_thread: FrameThread,
+    #[cfg(feature = "block-map")]
+    pub(crate) block_capture: Option<crate::block_map::Capture>,
     pub lf: LoopFilterState,
 
     /// In-loop filter flag word (DAV2D_INLOOPFILTER_* bits) threaded from the
@@ -427,6 +429,8 @@ pub struct DecoderContext {
     /// references whose turn to be displayed has come. The decoder drains this
     /// into its output ring in order.
     pub frame_out: Vec<crate::picture::Picture>,
+    #[cfg(feature = "block-map")]
+    pub(crate) block_request: Option<crate::block_map::Request>,
 
     /// Display position of the most recently queued frame (dav2d `c->dpb_poc`).
     /// The deferred-frame scans measure against it to decide which stored

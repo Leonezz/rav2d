@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 
+#[cfg(feature = "block-map")]
+use crate::block_map::{BlockMap, BlockMapError, Request};
 use crate::cpu;
 use crate::data::Data;
 use crate::dsp::{DSPContext, PalDSPContext, RefmvsDSPContext};
@@ -263,6 +265,8 @@ impl Decoder {
             inloop_filters: s.inloop_filters.to_flags(),
             run_decode: s.run_decode,
             frame_out: Vec::new(),
+            #[cfg(feature = "block-map")]
+            block_request: None,
             dpb_poc: 0,
             n_tc,
         };
@@ -377,6 +381,31 @@ impl Decoder {
         }
 
         self.output_image()
+    }
+
+    /// Like [`Self::get_picture`], observing at most one newly decoded picture.
+    ///
+    /// Call after [`Self::send_data`]. The inner result describes only block
+    /// capture. Its budget covers [`crate::block_map::BlockMap::retained_bytes`].
+    /// Previously queued, redisplayed or synthesized pictures may have no map.
+    /// To inspect each coded producer, set [`Settings::output_invisible_frames`].
+    /// No map is retained in a reference slot or across calls, including errors.
+    #[cfg(feature = "block-map")]
+    pub fn get_picture_with_blocks(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<(Picture, Result<BlockMap, BlockMapError>), Rav2dError> {
+        self.ctx.block_request = Some(Request::Pending(max_bytes));
+        let picture = self.get_picture();
+        let request = self.ctx.block_request.take();
+        let picture = picture?;
+        // The display queue may return a different picture first. Hints
+        // can repeat, whereas an output copy shares its producer's header.
+        let map = match (request, picture.frame_hdr.as_ref()) {
+            (Some(Request::Ready(origin, map)), Some(h)) if Arc::ptr_eq(h, &origin) => map,
+            _ => Err(BlockMapError::Unsupported),
+        };
+        Ok((picture, map))
     }
 
     /// Move everything `queue_output`/`queue_flush` has put in display order

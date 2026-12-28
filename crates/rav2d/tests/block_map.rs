@@ -1,0 +1,258 @@
+#![cfg(feature = "block-map")]
+
+use rav2d::block_map::{BlockMap, BlockMapError, BlockReference, Prediction, Translation};
+use rav2d::{Data, Decoder, Picture, Rav2dError, Settings};
+
+const SAMPLE: &[u8] = include_bytes!("data/cov-420-128x128.obu");
+const LIMIT: usize = 1 << 20;
+
+fn decoder(data: &[u8], n_threads: u32, output_invisible_frames: bool) -> Decoder {
+    let mut d = Decoder::open(&Settings {
+        n_threads,
+        output_invisible_frames,
+        ..Settings::default()
+    })
+    .unwrap();
+    d.send_data(Some(Data::wrap(data.to_vec()))).unwrap();
+    d
+}
+
+fn next(d: &mut Decoder) -> BlockMap {
+    let (pic, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    let map = map.unwrap();
+    assert_eq!(
+        (map.coded_width, map.coded_height),
+        (pic.p.w as u32, pic.p.h as u32)
+    );
+    assert!(map.retained_bytes() <= LIMIT);
+    map
+}
+
+fn same_pixels(a: &Picture, b: &Picture) {
+    for plane in 0..3 {
+        assert!(a.plane_rows_bytes(plane).eq(b.plane_rows_bytes(plane)));
+    }
+}
+
+// Expected leaves from AVM 1.0.0's luma MB_MODE_INFO grid, inspected before
+// update_frame_buffers clears the local-to-buffer reference mapping.
+#[test]
+fn native_leaves_and_ranked_references() {
+    let mut d = decoder(SAMPLE, 1, true);
+    let key = next(&mut d);
+    assert_eq!((key.sb_size, key.blocks().len()), (64, 232));
+    let first = key.at(31, 3).unwrap();
+    assert_eq!((first.x, first.y, first.width, first.height), (0, 0, 32, 4));
+    assert_eq!((first.q_index, first.intra_mode), (110, Some(2)));
+    let ibc = key.at(32, 0).unwrap();
+    assert_eq!(ibc.prediction, Prediction::IntraBlockCopy);
+    assert_eq!(ibc.references, [None; 2]);
+    assert!(std::ptr::eq(key.blocks(), key.clone().blocks()));
+
+    let hidden = next(&mut d);
+    let inter = hidden.at(40, 0).unwrap();
+    assert_eq!((inter.inter_mode, inter.q_index), (Some(15), 131));
+    assert_eq!(
+        inter.references,
+        [
+            Some(BlockReference {
+                ref_idx: 0,
+                slot: 0,
+                scaled: false,
+                translation: Some(Translation {
+                    dx_8: 424,
+                    dy_8: 256
+                }),
+            }),
+            None
+        ]
+    );
+    let warp = hidden.at(64, 0).unwrap();
+    assert_eq!(warp.prediction, Prediction::Warp);
+    assert_eq!(warp.references[0].unwrap().translation, None);
+
+    let compound = next(&mut d);
+    let masked = compound.at(64, 0).unwrap();
+    assert_eq!(masked.prediction, Prediction::Masked);
+    assert!(
+        masked
+            .references
+            .iter()
+            .all(|r| r.unwrap().translation.is_none())
+    );
+    let tip = next(&mut d);
+    let tip = tip.at(72, 120).unwrap();
+    assert_eq!(tip.prediction, Prediction::Tip);
+    assert_eq!(tip.references, [None; 2]);
+    let ranked = next(&mut d);
+    let skip = ranked.at(0, 0).unwrap();
+    assert!(skip.skip_mode && !skip.skip_txfm);
+    assert_eq!(
+        skip.references.map(|r| r.map(|r| (r.ref_idx, r.slot))),
+        [Some((0, 2)), Some((1, 1))]
+    );
+    let last = next(&mut d);
+    assert_eq!(
+        last.at(48, 0).unwrap().references[0].unwrap().translation,
+        Some(Translation { dx_8: 0, dy_8: -32 })
+    );
+}
+
+#[test]
+fn segment_deltas_edge_padding_and_implied_refinement() {
+    let mut d = decoder(include_bytes!("data/avmenc/avmenc-extseg.obu"), 1, true);
+    let segmented = next(&mut d);
+    let block = segmented.at(0, 0).unwrap();
+    assert_eq!((block.segment_id, block.q_index), (4, 94));
+
+    let mut d = decoder(include_bytes!("data/avmenc/avmenc-odd.obu"), 1, true);
+    let edges = next(&mut d);
+    let last = edges.at(65, 49).unwrap();
+    assert_eq!((last.x, last.y, last.width, last.height), (64, 32, 8, 32));
+    assert_eq!(edges.at(66, 49), None);
+    assert_eq!(edges.at(65, 50), None);
+
+    let mut d = decoder(include_bytes!("data/avmenc/avmenc-opfl2.obu"), 1, true);
+    for _ in 0..3 {
+        d.get_picture().unwrap();
+    }
+    let refined = next(&mut d);
+    let block = refined.at(8, 16).unwrap();
+    assert_eq!(
+        (block.inter_mode, block.prediction),
+        (Some(18), Prediction::Refined)
+    );
+    assert!(
+        block
+            .references
+            .iter()
+            .all(|r| r.unwrap().translation.is_none())
+    );
+}
+
+#[test]
+fn observation_and_budget_failures_preserve_pixels_and_cadence() {
+    let mut baseline = decoder(SAMPLE, 1, true);
+    let mut observed = decoder(SAMPLE, 1, true);
+    // Fail both before allocating the index and partway through recording.
+    for limit in [0, 5120, LIMIT, LIMIT, LIMIT, LIMIT] {
+        let (pic, map) = observed.get_picture_with_blocks(limit).unwrap();
+        same_pixels(&baseline.get_picture().unwrap(), &pic);
+        if limit < LIMIT {
+            assert_eq!(map.unwrap_err(), BlockMapError::BudgetExceeded);
+        } else {
+            assert!(map.unwrap().retained_bytes() <= limit);
+        }
+    }
+    assert!(matches!(
+        observed.get_picture_with_blocks(0),
+        Err(Rav2dError::Again)
+    ));
+    assert!(matches!(baseline.get_picture(), Err(Rav2dError::Again)));
+    observed.flush();
+    observed.send_data(Some(Data::wrap(vec![1, 2, 3]))).unwrap();
+    assert!(matches!(
+        observed.get_picture_with_blocks(0),
+        Err(Rav2dError::InvalidData)
+    ));
+    observed.flush();
+    observed
+        .send_data(Some(Data::wrap(SAMPLE.to_vec())))
+        .unwrap();
+    assert_eq!(next(&mut observed).blocks().len(), 232);
+}
+
+#[test]
+fn parallel_copy_and_grain_match_single_thread() {
+    for data in [
+        include_bytes!("data/cov-multitile-416x240.obu").as_slice(),
+        include_bytes!("data/hbd-10bit-128x128-grain.obu").as_slice(),
+    ] {
+        let mut single = decoder(data, 1, true);
+        let mut parallel = decoder(data, 4, true);
+        loop {
+            let (a, ma) = match single.get_picture_with_blocks(LIMIT) {
+                Ok(v) => v,
+                Err(Rav2dError::Again) => break,
+                Err(e) => panic!("{e:?}"),
+            };
+            let (b, mb) = parallel.get_picture_with_blocks(LIMIT).unwrap();
+            same_pixels(&a, &b);
+            let map = ma.unwrap();
+            assert_eq!(map, mb.unwrap());
+            if map.coded_width == 416 {
+                assert_eq!(map.at(128, 0).unwrap().tile, 0);
+                assert_eq!(map.at(256, 0).unwrap().tile, 1);
+            }
+        }
+        assert!(matches!(parallel.get_picture(), Err(Rav2dError::Again)));
+    }
+}
+
+#[test]
+fn no_map_for_deferred_or_redisplayed_pictures() {
+    let mut display = decoder(SAMPLE, 1, false);
+    for poc in 0..6 {
+        let (pic, map) = display.get_picture_with_blocks(LIMIT).unwrap();
+        assert_eq!(pic.frame_hdr.as_ref().unwrap().frame_offset, poc);
+        if matches!(poc, 2 | 5) {
+            assert_eq!(map.unwrap_err(), BlockMapError::Unsupported);
+        } else {
+            assert!(map.is_ok());
+        }
+    }
+
+    // First hidden key picture followed by a temporal delimiter and a regular
+    // show-existing OBU for slot 0 with derive_sef_order_hint=1 (§5.9.2).
+    let key = &include_bytes!("data/avmenc/avmenc-base.obu")[..781];
+    let mut d = decoder(key, 1, true);
+    let (origin, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    assert!(map.is_ok());
+    d.send_data(Some(Data::wrap(vec![1, 8, 2, 0x30, 0xc6])))
+        .unwrap();
+    let (replay, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    same_pixels(&origin, &replay);
+    assert_eq!(map.unwrap_err(), BlockMapError::Unsupported);
+}
+
+#[test]
+fn inferred_bru_leaves_are_distinct_from_a_whole_frame_copy() {
+    let mut partial = decoder(include_bytes!("data/bru-tiles-10bit.obu"), 1, true);
+    let mut inactive = decoder(include_bytes!("data/bru-inactive-10bit.obu"), 1, true);
+    for _ in 0..3 {
+        partial.get_picture().unwrap();
+        inactive.get_picture().unwrap();
+    }
+    let map = next(&mut partial);
+    let leaf = map.at(192, 0).unwrap();
+    assert_eq!((leaf.prediction, leaf.tile), (Prediction::BruCopy, 1));
+    assert_eq!(
+        leaf.references[0],
+        Some(BlockReference {
+            ref_idx: 2,
+            slot: 1,
+            scaled: false,
+            translation: Some(Translation { dx_8: 0, dy_8: 0 }),
+        })
+    );
+    for _ in 0..2 {
+        let (_, map) = inactive.get_picture_with_blocks(LIMIT).unwrap();
+        assert_eq!(map.unwrap_err(), BlockMapError::Unsupported);
+    }
+    assert_eq!(next(&mut inactive).blocks().len(), 6);
+}
+
+#[test]
+fn scaled_reference_keeps_the_native_motion_vector() {
+    let mut d = decoder(include_bytes!("data/resize-10bit-superres.obu"), 1, true);
+    let key = next(&mut d);
+    assert_eq!(key.coded_width, 128);
+    let resized = next(&mut d);
+    assert_eq!(resized.coded_width, 64);
+    let reference = resized.at(0, 0).unwrap().references[0].unwrap();
+    assert!(reference.scaled);
+    assert_eq!(
+        reference.translation,
+        Some(Translation { dx_8: 0, dy_8: 0 })
+    );
+}

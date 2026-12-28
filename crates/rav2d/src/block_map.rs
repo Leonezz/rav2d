@@ -1,0 +1,400 @@
+//! Optional luma coding blocks observed while decoding one picture.
+//!
+//! Coordinates are luma samples in the coded picture, before any crop. A leaf
+//! can extend into padding. No bitstream ranges are assigned to spatial leaves.
+
+use crate::headers::{FrameHeader, MAX_SEGMENTS, REFS_PER_FRAME, SequenceHeader};
+use crate::internal::FrameContext;
+use crate::levels::{
+    Av2Block, CompInterPredMode, CompInterType, INVALID_MV, InterPredMode, MotionMode, TIP_FRAME,
+};
+use std::fmt;
+use std::sync::Arc;
+
+/// A native block motion vector in eighths of a luma sample. A scaled
+/// reference additionally requires coordinate scaling during prediction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Translation {
+    pub dx_8: i32,
+    pub dy_8: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockReference {
+    /// Index in this frame's local, ranked reference list.
+    pub ref_idx: u8,
+    /// Reference buffer index before this frame's refresh.
+    pub slot: u8,
+    /// The reference has a different coded extent. In this case the raw
+    /// vector alone does not give the displacement between picture grids.
+    pub scaled: bool,
+    /// Omitted for warp, masked compound and subblock refinement.
+    pub translation: Option<Translation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prediction {
+    Intra,
+    Palette,
+    IntraBlockCopy,
+    Inter,
+    InterIntra,
+    Warp,
+    Refined,
+    Masked,
+    Tip,
+    /// Inferred copy in a partially active buffer region update.
+    BruCopy,
+}
+
+/// One luma leaf, including inferred values (AV2 §§5.20.3–5.20.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Zero-based tile index in raster order.
+    pub tile: u32,
+    pub segment_id: u8,
+    /// Segment-adjusted QIndex before plane-specific deltas (§7.14.2).
+    pub q_index: u16,
+    pub skip_mode: bool,
+    pub skip_txfm: bool,
+    pub prediction: Prediction,
+    /// Decoder luma prediction mode, when available.
+    pub intra_mode: Option<u8>,
+    /// Inter mode before any implicit optical-flow refinement (§5.20.7.6).
+    pub inter_mode: Option<u8>,
+    /// Local inter references only. Neither IBC nor TIP names a normal slot.
+    pub references: [Option<BlockReference>; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockMapError {
+    /// This output did not have its own luma leaf traversal in this call.
+    Unsupported,
+    /// The map would exceed the requested limit, or storage was unavailable.
+    BudgetExceeded,
+    /// The recorded data did not describe a complete, unambiguous picture.
+    Inconsistent,
+}
+
+impl fmt::Display for BlockMapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "no luma block traversal for this output",
+            Self::BudgetExceeded => "insufficient memory budget for luma block map",
+            Self::Inconsistent => "inconsistent luma block map",
+        })
+    }
+}
+
+impl std::error::Error for BlockMapError {}
+
+#[derive(PartialEq, Eq)]
+struct Storage {
+    stride: usize,
+    cells: Vec<u32>,
+    blocks: Vec<Block>,
+}
+
+/// A complete map. Cloning shares the index and block storage.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BlockMap {
+    pub coded_width: u32,
+    pub coded_height: u32,
+    /// Superblock side length in luma samples.
+    pub sb_size: u32,
+    storage: Arc<Storage>,
+}
+
+impl fmt::Debug for BlockMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BlockMap")
+            .field("coded_width", &self.coded_width)
+            .field("coded_height", &self.coded_height)
+            .field("sb_size", &self.sb_size)
+            .field("blocks", &self.storage.blocks.len())
+            .finish()
+    }
+}
+
+const FIXED_BYTES: usize = size_of::<Storage>() + 2 * size_of::<usize>();
+const EMPTY: u32 = u32::MAX;
+
+impl BlockMap {
+    /// Leaves in decode order, with no duplicate chroma or reconstruction pass.
+    pub fn blocks(&self) -> &[Block] {
+        &self.storage.blocks
+    }
+
+    /// Find the leaf containing a coded luma sample in constant time.
+    pub fn at(&self, x: u32, y: u32) -> Option<&Block> {
+        if x >= self.coded_width || y >= self.coded_height {
+            return None;
+        }
+        let index = (y as usize / 4)
+            .checked_mul(self.storage.stride)?
+            .checked_add(x as usize / 4)?;
+        self.blocks().get(*self.storage.cells.get(index)? as usize)
+    }
+
+    /// Shared allocation in bytes, including both vector capacities and Arc
+    /// counters, excluding allocator overhead. Charge once across clones.
+    pub fn retained_bytes(&self) -> usize {
+        FIXED_BYTES
+            + self.storage.cells.capacity() * size_of::<u32>()
+            + self.storage.blocks.capacity() * size_of::<Block>()
+    }
+}
+
+pub(crate) enum Request {
+    Pending(usize),
+    Ready(Arc<FrameHeader>, Result<BlockMap, BlockMapError>),
+}
+
+pub(crate) struct Capture(Result<Builder, BlockMapError>);
+
+struct Builder {
+    storage: Storage,
+    max_blocks: usize,
+    global_warp: [u8; REFS_PER_FRAME],
+    scaled: [bool; REFS_PER_FRAME],
+}
+
+impl Capture {
+    pub(crate) fn new(fc: &FrameContext, max_bytes: usize) -> Self {
+        Self(Builder::new(fc, max_bytes))
+    }
+
+    /// Never propagate an observation failure into the decoder. Discard even a
+    /// partially populated map immediately and stop recording for this picture.
+    pub(crate) fn record(
+        &mut self,
+        seq: &SequenceHeader,
+        frame: &FrameHeader,
+        q: i32,
+        b: &Av2Block,
+        [bx, by, bw, bh]: [i32; 4],
+        tile: u32,
+        bru_copy: bool,
+        compound_mode: Option<u8>,
+    ) {
+        let Ok(builder) = &mut self.0 else { return };
+        if bx < 0 || by < 0 || bw <= 0 || bh <= 0 || b.seg_id as usize >= MAX_SEGMENTS {
+            self.0 = Err(BlockMapError::Inconsistent);
+            return;
+        }
+        let mut block = Block {
+            x: bx as u32 * 4,
+            y: by as u32 * 4,
+            width: bw as u32 * 4,
+            height: bh as u32 * 4,
+            tile,
+            segment_id: b.seg_id,
+            q_index: frame
+                .segmentation
+                .q_index(q, b.seg_id as usize, i32::from(seq.hbd)) as u16,
+            skip_mode: b.skip_mode != 0,
+            skip_txfm: b.skip_txfm != 0,
+            prediction: Prediction::Intra,
+            intra_mode: None,
+            inter_mode: compound_mode,
+            references: [None; 2],
+        };
+        let result = block
+            .read_prediction(seq, frame, b, bru_copy, builder)
+            .and_then(|()| builder.push(block));
+        if let Err(e) = result {
+            self.0 = Err(e);
+        }
+    }
+
+    pub(crate) fn finish(self, frame: &FrameHeader) -> Result<BlockMap, BlockMapError> {
+        let storage = self.0?.storage;
+        if storage.cells.contains(&EMPTY) {
+            return Err(BlockMapError::Inconsistent);
+        }
+        Ok(BlockMap {
+            coded_width: frame.width as u32,
+            coded_height: frame.height as u32,
+            sb_size: 64 << frame.sb128,
+            storage: Arc::new(storage),
+        })
+    }
+}
+
+impl Builder {
+    fn new(fc: &FrameContext, max_bytes: usize) -> Result<Self, BlockMapError> {
+        use BlockMapError::{BudgetExceeded, Inconsistent};
+
+        let (cols, rows) = (fc.bw, fc.bh);
+        if cols <= 0 || rows <= 0 {
+            return Err(Inconsistent);
+        }
+        let stride = cols as usize;
+        let count = stride.checked_mul(rows as usize).ok_or(BudgetExceeded)?;
+        let bytes = max_bytes.saturating_sub(FIXED_BYTES);
+        if count > (bytes.saturating_sub(size_of::<Block>()) / size_of::<u32>()) {
+            return Err(BudgetExceeded);
+        }
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(count).map_err(|_| BudgetExceeded)?;
+        let max_blocks = (bytes.saturating_sub(cells.capacity() * size_of::<u32>())
+            / size_of::<Block>())
+        .min(count)
+        .min(EMPTY as usize);
+        if max_blocks == 0 {
+            return Err(BudgetExceeded);
+        }
+        cells.resize(count, EMPTY);
+        Ok(Self {
+            storage: Storage {
+                stride,
+                cells,
+                blocks: Vec::new(),
+            },
+            max_blocks,
+            global_warp: fc.gmv_warp_allowed,
+            scaled: std::array::from_fn(|i| fc.svc[i].iter().any(|axis| axis.scale != 0)),
+        })
+    }
+
+    fn push(&mut self, block: Block) -> Result<(), BlockMapError> {
+        use BlockMapError::{BudgetExceeded, Inconsistent};
+
+        let Storage {
+            stride,
+            cells,
+            blocks,
+        } = &mut self.storage;
+        let col = block.x as usize / 4;
+        let row = block.y as usize / 4;
+        let rows = cells.len() / *stride;
+        if col >= *stride || row >= rows {
+            return Err(Inconsistent);
+        }
+        let index = blocks.len();
+        if index == blocks.capacity() {
+            if index >= self.max_blocks {
+                return Err(BudgetExceeded);
+            }
+            let target = (index * 2).max(16).min(self.max_blocks);
+            blocks
+                .try_reserve_exact(target - index)
+                .map_err(|_| BudgetExceeded)?;
+            if blocks.capacity() > self.max_blocks {
+                return Err(BudgetExceeded);
+            }
+        }
+
+        // Retain the actual leaf dimensions, clipping only the 4x4 lookup grid.
+        let end = (col + block.width as usize / 4).min(*stride);
+        for y in row..(row + block.height as usize / 4).min(rows) {
+            let start = y * *stride;
+            let span = &mut cells[start + col..start + end];
+            if span.iter().any(|&v| v != EMPTY) {
+                return Err(Inconsistent);
+            }
+            span.fill(index as u32);
+        }
+        blocks.push(block);
+        Ok(())
+    }
+}
+
+impl Block {
+    fn read_prediction(
+        &mut self,
+        seq: &SequenceHeader,
+        frame: &FrameHeader,
+        b: &Av2Block,
+        bru_copy: bool,
+        builder: &Builder,
+    ) -> Result<(), BlockMapError> {
+        use BlockMapError::Inconsistent;
+        use Prediction::*;
+
+        if b.intrabc != 0 {
+            self.prediction = IntraBlockCopy;
+            return Ok(());
+        }
+        if b.is_intra != 0 {
+            // SAFETY: decode_b populated the intra arm for this luma leaf.
+            let intra = unsafe { b.data.intra };
+            if intra.pal_sz != 0 {
+                self.prediction = Palette;
+            } else if intra.dip == 0 {
+                self.intra_mode = Some(intra.y_mode);
+            }
+            return Ok(());
+        }
+
+        // SAFETY: this is an inter leaf, with both local references resolved.
+        let (inter, refs) = unsafe { (b.data.inter, b.ref_pair.r) };
+        self.inter_mode.get_or_insert(inter.inter_mode);
+        if refs[0] == TIP_FRAME as i8 {
+            self.prediction = Tip;
+            return Ok(());
+        }
+        let global = inter.inter_mode == InterPredMode::GlobalMv as u8
+            || inter.inter_mode == CompInterPredMode::GlobalMvGlobalMv as u8;
+        let mut warp = inter.motion_mode >= MotionMode::WarpCausal as u8
+            || inter.inter_mode == InterPredMode::WarpMv as u8
+            || inter.inter_mode == InterPredMode::WarpNewMv as u8;
+        for (i, r) in refs.into_iter().enumerate() {
+            if i == 1 && r == -1 {
+                break;
+            }
+            let ref_idx = u8::try_from(r).map_err(|_| Inconsistent)?;
+            let slot = *frame.refidx.get(ref_idx as usize).ok_or(Inconsistent)? as u8;
+            if ref_idx >= frame.n_ref_frames || slot >= seq.ref_frames {
+                return Err(Inconsistent);
+            }
+            // Match global warp eligibility decided during reference setup.
+            warp |= global
+                && self.width.min(self.height) >= 8
+                && builder.global_warp[ref_idx as usize] != 0;
+            self.references[i] = Some(BlockReference {
+                ref_idx,
+                slot,
+                scaled: builder.scaled[ref_idx as usize],
+                translation: None,
+            });
+        }
+        self.prediction = if bru_copy {
+            BruCopy
+        } else if warp {
+            Warp
+        } else if inter.inter_mode >= CompInterPredMode::OpflNearMvNearMv as u8
+            || (inter.refine_mv != 0 && inter.comp_type == CompInterType::Avg as u8)
+        {
+            Refined
+        } else if inter.comp_type == CompInterType::Wedge as u8
+            || inter.comp_type == CompInterType::Seg as u8
+        {
+            Masked
+        } else if inter.motion_mode == MotionMode::InterIntra as u8 {
+            InterIntra
+        } else {
+            Inter
+        };
+        if matches!(self.prediction, Inter | InterIntra | BruCopy) {
+            for (i, reference) in self.references.iter_mut().enumerate() {
+                if let Some(r) = reference {
+                    // SAFETY: both views of Mv have the same initialized bits.
+                    let mv = unsafe { inter.mv[i].c };
+                    if mv.x == INVALID_MV || mv.y == INVALID_MV {
+                        return Err(Inconsistent);
+                    }
+                    r.translation = Some(Translation {
+                        dx_8: mv.x,
+                        dy_8: mv.y,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}

@@ -103,6 +103,9 @@ pub(crate) mod thread_task;
 pub(crate) mod warpmv;
 pub(crate) mod wedge;
 
+#[cfg(feature = "block-map")]
+pub mod block_map;
+
 mod data;
 mod decoder;
 mod error;

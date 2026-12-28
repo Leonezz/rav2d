@@ -2322,6 +2322,8 @@ pub struct ReconCtx<'a, 'f, BD: crate::pixel::BitDepth> {
     /// pass stores each fully-parsed `Av2Block` at its top-left position; the
     /// consume pass reconstructs from them without touching the bitstream.
     pub ft_b: &'a mut [Av2Block],
+    #[cfg(feature = "block-map")]
+    capture: Option<(&'a mut crate::block_map::Capture, u32)>,
     /// Per-4x4-position staged warp models: `recon.warpmv` is derived during
     /// the parse (MV-resolution) step and consumed by warp MC in recon, so the
     /// consume pass must restore it per block alongside `ft_b`.
@@ -2472,6 +2474,7 @@ pub fn decode_tile_sbrow_entropy<BD: crate::pixel::BitDepth>(
     ft_q_idx: &mut usize,
     part_w_idx: &mut usize,
     part_r_idx: &mut usize,
+    #[cfg(feature = "block-map")] mut capture: Option<&mut crate::block_map::Capture>,
 ) -> Result<(), ()> {
     let sb_step = fi.sb_step;
     let sb256y = by >> 6;
@@ -2706,6 +2709,11 @@ pub fn decode_tile_sbrow_entropy<BD: crate::pixel::BitDepth>(
             ft_cbi: &mut *ft_cbi,
             ft_b4_stride,
             ft_b: &mut *ft_b,
+            #[cfg(feature = "block-map")]
+            capture: capture.as_deref_mut().map(|map| {
+                let tile = tile_row * i32::from(frame_hdr.tiling.t.cols) + ts.tiling.col;
+                (map, tile as u32)
+            }),
             ft_warp: &mut *ft_warp,
             bd,
             dst_y: &mut *dst_y,
@@ -2972,6 +2980,8 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
         refcnt,
         refpoc,
         svc,
+        #[cfg(feature = "block-map")]
+        block_capture,
         ..
     } = fc;
     let fc_sb256h = *sb256h;
@@ -3428,6 +3438,8 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
                                 &mut ft_q_idx,
                                 &mut part_w_idxs[tc],
                                 &mut part_r_idxs[tc],
+                                #[cfg(feature = "block-map")]
+                                block_capture.as_mut(),
                             )?;
                         }
                         // Snapshot this sbrow's refmvs `r` rows: the 64-row window is
@@ -3557,6 +3569,8 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
                                 &mut ft_q_idx,
                                 &mut part_w_idxs[tc],
                                 &mut part_r_idxs[tc],
+                                #[cfg(feature = "block-map")]
+                                block_capture.as_mut(),
                             )?;
                         }
                         by += sb_step;
@@ -3641,6 +3655,8 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
                                 &mut ft_q_idx_sp,
                                 &mut part_w_idxs[tc],
                                 &mut part_r_idxs[tc],
+                                #[cfg(feature = "block-map")]
+                                block_capture.as_mut(),
                             )?;
                         }
                         by += sb_step;
@@ -4756,8 +4772,22 @@ fn reconstruct_and_store(
         copy_picture_planes_mt(src, &mut fc.cur_pic, n_tc as u32);
         save_inactive_mvs(&mut fc, bru.reference);
     } else {
+        #[cfg(feature = "block-map")]
+        if let Some(crate::block_map::Request::Pending(limit)) = c.block_request
+            && (frame_hdr.show_immediate != 0 || c.output_invisible_frames)
+            && frame_hdr.tip.frame_mode != 2
+        {
+            fc.block_capture = Some(crate::block_map::Capture::new(&fc, limit));
+        }
         decode_frame(&mut fc, n_tc, n_passes, in_cdf_ref.as_ref(), qcat)
             .map_err(|_| Rav2dError::InvalidData)?;
+        #[cfg(feature = "block-map")]
+        if let Some(capture) = fc.block_capture.take() {
+            c.block_request = Some(crate::block_map::Request::Ready(
+                frame_hdr.clone(),
+                capture.finish(&frame_hdr),
+            ));
+        }
     }
 
     // ---- Reference-list + CDF update per refresh_frame_flags (decode.c:5694) ----
@@ -6785,6 +6815,8 @@ fn decode_b<BD: crate::pixel::BitDepth>(
     }
 
     // Inter mode path
+    #[cfg(feature = "block-map")]
+    let mut coded_compound_mode = None;
     let mut mvprec_def = 1u8;
     if let Some(reference) = bru_copy {
         // §§5.20.5.2, 8.3.2: integer precision, use_most_probable_precision
@@ -7089,6 +7121,10 @@ fn decode_b<BD: crate::pixel::BitDepth>(
                         coded_mode = final_inter_mode;
                     }
                 }
+            }
+            #[cfg(feature = "block-map")]
+            {
+                coded_compound_mode = Some(coded_mode);
             }
             unsafe {
                 b.data.inter.inter_mode = final_inter_mode;
@@ -9472,6 +9508,21 @@ fn decode_b<BD: crate::pixel::BitDepth>(
         }
     }
 
+    // The reconstruction-only pass returns above. Observe the final luma
+    // decision once, after all inferred modes, references and MVs are known.
+    #[cfg(feature = "block-map")]
+    if has_luma && let Some((capture, tile)) = &mut recon.capture {
+        capture.record(
+            recon.seq_hdr,
+            recon.frm_hdr,
+            recon.last_qidx,
+            &b,
+            [bx, by, bw4, bh4],
+            *tile,
+            inferred,
+            coded_compound_mode,
+        );
+    }
     Ok(b)
 }
 
@@ -19516,6 +19567,8 @@ mod tests {
                 ft_cbi: &mut [],
                 ft_b4_stride: 0,
                 ft_b: &mut [],
+                #[cfg(feature = "block-map")]
+                capture: None,
                 ft_warp: &mut [],
                 bd: crate::pixel::BitDepth8,
                 dst_y: &mut __ty,

@@ -4239,6 +4239,8 @@ mod tests {
             inloop_filters: 0,
             run_decode: false,
             frame_out: Vec::new(),
+            #[cfg(feature = "block-map")]
+            block_request: None,
             dpb_poc: 0,
             n_tc: 1,
         }
