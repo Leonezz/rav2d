@@ -634,11 +634,12 @@ pub fn get_prev_frame_segid(
     ref_seg_map: &[u8],
     stride: isize,
 ) -> u32 {
-    let mut seg_id = 8u32;
+    // §5.20.7.4: every covered cell can be in the upper half of the map.
+    let mut seg_id = (MAX_SEGMENTS - 1) as u32;
     let mut off = (by as isize * stride + bx as isize) as usize;
     for _ in 0..h4 {
         for x in 0..w4 as usize {
-            seg_id = imin(seg_id as i32, ref_seg_map[off + x] as i32) as u32;
+            seg_id = seg_id.min(u32::from(ref_seg_map[off + x]));
         }
         if seg_id == 0 {
             break;
@@ -19772,6 +19773,16 @@ mod tests {
 
         let id = get_prev_frame_segid(0, 2, 2, 1, &seg_map, 8);
         assert_eq!(id, 2);
+    }
+
+    #[test]
+    fn test_get_prev_frame_segid_extended() {
+        // Only the clipped block area participates, not the zero padding.
+        let map = [0, 0, 0, 0, 0, 15, 12, 0, 0, 11, 9, 0];
+        assert_eq!(get_prev_frame_segid(1, 1, 2, 2, &map, 4), 9);
+        assert_eq!(get_prev_frame_segid(1, 1, 1, 2, &map, 4), 11);
+        assert_eq!(get_prev_frame_segid(1, 1, 2, 1, &map, 4), 12);
+        assert_eq!(get_prev_frame_segid(1, 1, 1, 1, &map, 4), 15);
     }
 
     #[test]
