@@ -3244,6 +3244,32 @@ fn bit_exact_bru_partial_updates() {
     }
 }
 
+// First three temporal units from AVM 1.0.0 --obu --limit=9 --passes=1
+// --cpu-used=9 --threads=1 --lag-in-frames=4 --width=178 --height=84
+// --qp=114 --end-usage=q --i444 --bit-depth=10 --input-bit-depth=10.
+// Plane p of frame t is (17*x + 67*y + 3*x*y + 191*p + 47*t) & 1023.
+// Picture 2 uses NEARMV at (172,64), a clipped 16x4 block. Dropping
+// the aligned above candidate changes DRL index 2 from (0,0) to (0,-16).
+#[test]
+fn bit_exact_rightmost_top_at_superblock_edge() {
+    let clip = data("sb-row-right-edge-444-10bit.obu");
+    for threads in [1, 4] {
+        let frames = decode_threaded_output(&clip, threads, false, false);
+        assert_eq!(frames.len(), 3, "{threads} threads");
+        let mut output = Md5::new();
+        for frame in &frames {
+            assert_eq!(
+                (frame.w, frame.h, frame.bpc, frame.layout),
+                (178, 84, 10, 3)
+            );
+            for plane in &frame.planes {
+                output.update(plane);
+            }
+        }
+        assert_eq!(output.finish(), "5e6d4dbd9fc26f702666bfb5d6e6589e");
+    }
+}
+
 // AVM 1.0.0 --sb-size=128 --cpu-used=9 --end-usage=q --qp=138
 // --lag-in-frames=0 --enable-tip=0, one input frame with --limit=2.
 // Plane p = 0, 1, 2 is constant 60 + 44*p, except for split-* where

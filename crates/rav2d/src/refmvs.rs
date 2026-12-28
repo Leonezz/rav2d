@@ -1622,6 +1622,33 @@ pub fn add_spatial_candidate(
     }
 }
 
+// AV2 §§7.11.4, 7.12.2.1 and 7.12.2.6: the row above a superblock
+// is cached on an 8x8 grid. Check the aligned scan point against the
+// tile, even if the current block extends past the visible edge.
+#[inline]
+pub(crate) fn rightmost_top(
+    rt: &Tile,
+    bx4: i32,
+    by4: i32,
+    bw4: i32,
+    sb_border: bool,
+) -> Option<(&Block, i32)> {
+    let col = if sb_border {
+        (bx4 & !1) + (bw4 - 2).max(0)
+    } else {
+        bx4 + bw4 - 1
+    };
+    if by4 <= rt.tile_row.start || col < rt.tile_col.start || col >= rt.tile_col.end {
+        return None;
+    }
+    let block = if sb_border {
+        &rt.ra[rt.ra_off + (col >> 1) as usize]
+    } else {
+        &rt.r[((by4 - 1) & 63) as usize * 128 + (col & 127) as usize]
+    };
+    Some((block, col - bx4))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn refmvs_find(
     rt: &Tile,
@@ -1746,7 +1773,7 @@ pub fn refmvs_find(
     let (x_off, abw4): (i32, i32);
     let mut tl: Option<&Block> = None;
     let mut lmt: Option<&Block> = None;
-    let mut rmt: Option<&Block> = None;
+    let rmt = rightmost_top(rt, bx4, by4, bw4, is_sb_boundary);
     let mut tr: Option<&Block> = None;
     if have_top {
         if is_sb_boundary {
@@ -1764,9 +1791,6 @@ pub fn refmvs_find(
             if bw4 > 2 {
                 lmt = Some(&rt.ra[rt.ra_off + (bx4 >> 1) as usize]);
             }
-            if bw4 == w4 {
-                rmt = Some(&rt.ra[rt.ra_off + (bx4 >> 1) as usize + (aw >> 1) as usize - 1]);
-            }
             if bx4 - xo + aw < rt.tile_col.end && bw4 <= 16 {
                 tr = Some(&rt.ra[rt.ra_off + (bx4 >> 1) as usize + (aw >> 1) as usize]);
             }
@@ -1778,10 +1802,6 @@ pub fn refmvs_find(
             }
             if bw4 > 1 {
                 lmt = Some(&rt.r[((by4 - 1) & 63) as usize * 128 + (bx4 & 127) as usize]);
-            }
-            if bw4 == w4 {
-                rmt =
-                    Some(&rt.r[((by4 - 1) & 63) as usize * 128 + ((bx4 + bw4 - 1) & 127) as usize]);
             }
             if (bx4 + bw4) & (rf.sbsz - 1) != 0 && bx4 + bw4 < rt.tile_col.end && bw4 <= 16 {
                 let candidate =
@@ -1811,7 +1831,7 @@ pub fn refmvs_find(
             get_warpmv_proj(&bml_b.m, bx4 * 4, (by4 + bh4) * 4, minx, maxx, miny, maxy)
         };
         if let Some(tl_b) = tl
-            && let Some(rmt_b) = rmt
+            && let Some((rmt_b, _)) = rmt
         {
             let tl_ref_idx = (unsafe { tl_b.r#ref.r[0] } != ref0) as usize;
             let tr_ref_idx = (unsafe { rmt_b.r#ref.r[0] } != ref0) as usize;
@@ -1963,9 +1983,8 @@ pub fn refmvs_find(
     } else {
         -1
     };
-    if let Some(rmt_b) = rmt {
+    if let Some((rmt_b, xpos)) = rmt {
         add_matrix!(rmt_b);
-        let xpos = abw4 - (1 << is_sb_boundary as i32) - x_off;
         add_spatial_candidate(
             -1,
             xpos,
@@ -3832,6 +3851,26 @@ pub fn splat_comp_wedgemv(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rightmost_top_uses_the_aligned_column_and_offset() {
+        let mut rt = make_default_tile();
+        rt.tile_col.end = 46;
+        rt.ra_off = 3;
+        rt.ra = vec![Block::default(); rt.ra_off + 23];
+        rt.r = vec![Block::default(); 16 * 128];
+        rt.ra[rt.ra_off + 22].bs = 1;
+        rt.r[14 * 128 + 45].bs = 2;
+        let sample =
+            |x, y, w| rightmost_top(&rt, x, y, w, y % 16 == 0).map(|(block, dx)| (block.bs, dx));
+        assert_eq!(sample(43, 16, 4), Some((1, 1)));
+        assert_eq!(sample(45, 16, 1), Some((1, -1)));
+        assert_eq!(sample(45, 16, 2), Some((1, -1)));
+        assert_eq!(sample(44, 16, 4), None);
+        assert_eq!(sample(43, 15, 4), None);
+        assert_eq!(sample(42, 15, 4), Some((2, 3)));
+        assert_eq!(sample(43, 0, 4), None);
+    }
 
     #[test]
     fn test_temporal_block_default() {

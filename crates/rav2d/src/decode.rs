@@ -8883,23 +8883,17 @@ fn decode_b<BD: crate::pixel::BitDepth>(
                         };
                         match_ref(r)
                     };
-                    let rmt_ok = have_top && bx + bw4 <= fi.tile_col_end && {
-                        let r = if is_sb_boundary {
-                            &recon.rt.ra[recon.rt.ra_off + (((bx & !1) + bw4 - 2) >> 1) as usize]
-                        } else {
-                            &recon.rt.r
-                                [((by - 1) & 63) as usize * 128 + ((bx + bw4 - 1) & 127) as usize]
-                        };
-                        match_ref(r)
-                    };
                     if x_off != 0 || y_off != 0 {
                         // already set above
                     } else if bml_ok {
                         y_off = bh4 - 1;
                         x_off = -1;
-                    } else if rmt_ok {
+                    } else if let Some((r, dx)) =
+                        refmvs::rightmost_top(recon.rt, bx, by, bw4, is_sb_boundary)
+                        && match_ref(r)
+                    {
                         y_off = -1;
-                        x_off = -(bx & is_sb_boundary as i32) + bw4 - (1 + is_sb_boundary as i32);
+                        x_off = dx;
                     } else if tml_ok {
                         y_off = 0;
                         x_off = -1;
