@@ -524,6 +524,63 @@ fn implicit_mask_uses_the_unextended_source_start_on_each_plane() {
 }
 
 #[test]
+fn explicit_and_inherited_cwp_keep_their_signed_weights_and_precision() {
+    // AVM 1.0.0, display 2 Cb. The middle pair inherits 12/16 from
+    // the skip candidate. Rounding the predictions first gives 111
+    // instead of 110 at (7,10), and 124 instead of 123 at (9,8).
+    let bytes = include_bytes!("data/avmenc/avmenc-aspect2.obu");
+    for threads in [1, 4] {
+        let mut d = decoder(bytes, threads, true);
+        let refs: Vec<_> = (0..4).map(|_| d.get_picture().unwrap()).collect();
+        let (picture, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+        let map = map.unwrap();
+        let mut previous = None;
+        for (x, y, weight, inherited, second, values, expected) in [
+            (4, 8, 12, false, 2, [2002, 1972], 125),
+            (7, 10, 12, false, 2, [1754, 1791], 110),
+            (8, 8, 12, true, 2, [1981, 1962], 124),
+            (9, 8, 12, true, 2, [1981, 1960], 123),
+            (27, 7, 10, false, 3, [2041, 2038], 127),
+        ] {
+            let (block, plans) = map.compound_at(1, x, y).unwrap();
+            assert!(block.skip_txfm);
+            assert_eq!(block.skip_mode, inherited);
+            assert_eq!(map.compound_at(0, 2 * x, 2 * y), None);
+            let [a, b] = [0, 1].map(|i| {
+                let plan = plans[i];
+                let weight = [weight, 16 - weight][i];
+                assert_eq!(
+                    plan.compound_input(),
+                    Some((i as u8, CompoundBlend::Cwp { weight, inherited }))
+                );
+                let src: &Picture = &refs[[0, second][i]];
+                let prepared = plan
+                    .prepare(|tap| {
+                        src.plane_row_u8(1, tap.at.1 as usize)?
+                            .get(tap.at.0 as usize)
+                            .copied()
+                            .map(u16::from)
+                    })
+                    .unwrap();
+                assert_eq!(prepared.interpolated(), values[i]);
+                prepared
+            });
+            if let Some((kind, prev)) = previous
+                && kind != (weight, inherited)
+            {
+                assert_eq!(a.combine(prev), None);
+            }
+            previous = Some(((weight, inherited), b));
+            assert_eq!(a.combine(b), Some(expected));
+            assert_eq!(
+                u16::from(picture.plane_row_u8(1, y as usize).unwrap()[x as usize]),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn average_preserves_both_unrounded_inputs_and_their_own_plane_decisions() {
     // AVM 1.0.0 rawvideo. Coded picture 6 of aspect2 is displayed at
     // index 3. The other checks use display 1. Independently rounding

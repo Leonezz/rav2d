@@ -1002,7 +1002,9 @@ pub static FSC_BSIZE_GROUPS: [u8; N_BS_SIZES] = {
     t
 };
 
-pub static CWP_WEIGHTING_FACTOR: [[i8; 5]; 2] = [[8, 12, 4, 10, 6], [8, 12, 4, 20, -4]];
+pub(crate) const CWP_EQUAL: i8 = 8;
+pub static CWP_WEIGHTING_FACTOR: [[i8; 5]; 2] =
+    [[CWP_EQUAL, 12, 4, 10, 6], [CWP_EQUAL, 12, 4, 20, -4]];
 
 // indexed by inter_mode - CompInterPredMode::NearMvNewMv
 pub static AMVD_MODE_CONTEXT: [u8; 10] = {
@@ -6693,7 +6695,6 @@ fn decode_b<BD: crate::pixel::BitDepth>(
         // clear. The neighbour cache stores that flag in bit 0 and
         // MvPrecision < FrameMvPrecision in bit 1.
         const MV_PRECISION_ONE_PEL: i8 = 3;
-        const CWP_EQUAL: i8 = 8;
         mvprec_def = u8::from(fi.mv_precision != 0) << 1;
         b.ref_pair = RefPair { r: [reference, -1] };
         b.data.inter = crate::levels::Av2BlockInter {
@@ -7472,7 +7473,6 @@ fn decode_b<BD: crate::pixel::BitDepth>(
                 // cwp_weighting_factor[!(refdir[ref0] ^ refdir[ref1])][n]
                 // (decode.c:2922-2927). The selector is the NEGATED xor of the two
                 // refs' directions: same-direction pair -> row 1, opposite -> row 0.
-                static CWP_WEIGHTING_FACTOR: [[i8; 5]; 2] = [[8, 12, 4, 10, 6], [8, 12, 4, 20, -4]];
                 let xor = (fi.refdir[ref0 as usize] ^ fi.refdir[ref1 as usize]) & 1;
                 let row = (xor == 0) as usize;
                 unsafe {
@@ -12399,6 +12399,15 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         }
     }
 
+    #[cfg(feature = "block-map")]
+    let trace_compound = recon.capture.is_some()
+        && !is_opfl
+        && warp_use == [false; 2]
+        && motion_mode == MotionMode::Translation as u8
+        && comp_type == crate::levels::CompInterType::Avg as u8
+        && (cwp_idx == i32::from(CWP_EQUAL) || recon.seq_hdr.cwp)
+        && recon.coef_source != CoefSource::Consume;
+
     // ---- luma ----
     if has_luma {
         let b_dim = &BLOCK_DIMENSIONS[lbs as u8 as usize];
@@ -12520,7 +12529,9 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             }
             _ => {
                 // AVG (or implicit mask / CWP weighted)
-                if cwp_idx == 8 {
+                #[cfg(feature = "block-map")]
+                let mut masked = false;
+                if cwp_idx == i32::from(CWP_EQUAL) {
                     // For OPFL/refine blocks the BACP mask is already derived by
                     // `opfl_pred` (recon_tmpl.c:3247 only re-runs `get_mask` for
                     // the plain-MC `bacp==2` case).
@@ -12568,18 +12579,9 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                             h,
                         );
                     }
-                    // The blend decision is local to this plane. In
-                    // particular an AVG syntax mode may use a BACP mask.
                     #[cfg(feature = "block-map")]
-                    if let Some((capture, _)) = &mut recon.capture
-                        && !is_opfl
-                        && warp_use == [false; 2]
-                        && motion_mode == MotionMode::Translation as u8
-                        && comp_type == crate::levels::CompInterType::Avg as u8
-                        && refp.iter().all(|p| p.data[0].is_some())
-                        && recon.coef_source != CoefSource::Consume
                     {
-                        capture.translation_luma(bacp != 0);
+                        masked = bacp != 0;
                     }
                 } else {
                     mc_w_avg(
@@ -12592,6 +12594,15 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                         h,
                         cwp_idx,
                     );
+                }
+                // Only BACP varies by plane. The actual first weight of
+                // mc_w_avg is stored once on the owning luma leaf.
+                #[cfg(feature = "block-map")]
+                if trace_compound
+                    && let Some((capture, _)) = &mut recon.capture
+                    && refp.iter().all(|p| p.data[0].is_some())
+                {
+                    capture.translation_luma(masked);
                 }
             }
         }
@@ -12879,7 +12890,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     mc_mask(bd, dst, uv_stride, a0, a1, cw, ch, &seg_mask[mask_off..]);
                 }
                 _ => {
-                    if cwp_idx == 8 {
+                    if cwp_idx == i32::from(CWP_EQUAL) {
                         // BACP (implicit masked blend) for chroma. For OPFL the
                         // per-plane mask is derived by `rmv_uvpred`. For plain
                         // compound AVG the chroma mask is recomputed from the
@@ -12919,25 +12930,22 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                             } else {
                                 mc_avg(bd, dst, uv_stride, &tmp0[0], &tmp1[0], cw, ch);
                             }
-                            // Cb selected the mask and Cr reused it. Both
-                            // went through the same unrefined MC branch.
-                            #[cfg(feature = "block-map")]
-                            if let Some((capture, _)) = &mut recon.capture
-                                && pl == 2
-                                && has_luma
-                                && warp_use == [false; 2]
-                                && motion_mode == MotionMode::Translation as u8
-                                && comp_type == crate::levels::CompInterType::Avg as u8
-                                && refp
-                                    .iter()
-                                    .all(|p| p.data[1].is_some() && p.data[2].is_some())
-                                && recon.coef_source != CoefSource::Consume
-                            {
-                                capture.translation_chroma(chroma_bacp);
-                            }
                         }
                     } else {
                         mc_w_avg(bd, dst, uv_stride, &tmp0[0], &tmp1[0], cw, ch, cwp_idx);
+                    }
+                    // Cr reuses the Cb decision. Both went through the
+                    // same unrefined MC branch.
+                    #[cfg(feature = "block-map")]
+                    if trace_compound
+                        && let Some((capture, _)) = &mut recon.capture
+                        && pl == 2
+                        && has_luma
+                        && refp
+                            .iter()
+                            .all(|p| p.data[1].is_some() && p.data[2].is_some())
+                    {
+                        capture.translation_chroma(chroma_bacp);
                     }
                 }
             }

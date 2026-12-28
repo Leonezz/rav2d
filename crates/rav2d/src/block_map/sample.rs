@@ -1,7 +1,7 @@
 //! Per-sample evidence for the unscaled translation branch (§§7.13.3.16–18).
 
 use super::{Block, FilterMode};
-use crate::decode::emulated_axis;
+use crate::decode::{CWP_EQUAL, CWP_WEIGHTING_FACTOR, emulated_axis};
 use crate::mc;
 use crate::pixel::{BitDepth, BitDepth8, BitDepth16, Pixel};
 
@@ -26,6 +26,12 @@ pub enum CompoundBlend {
     ImplicitMask {
         weight: u8,
     },
+    /// Signed weight of this input in sixteenths. In skip mode the
+    /// selected motion candidate supplies the weight instead of cwp_idx.
+    Cwp {
+        weight: i8,
+        inherited: bool,
+    },
 }
 
 /// Self-contained input geometry. This does not retain a picture or block map.
@@ -33,8 +39,8 @@ pub enum CompoundBlend {
 pub struct SamplePlan {
     bit_depth: u8,
     leg: Option<u8>,
-    // Native six-bit mask for the first input, identical on both plans.
-    mask: Option<u8>,
+    // The first input's effective blend is identical on both plans.
+    first_blend: CompoundBlend,
     origin: [i32; 2],
     phase: [u8; 2],
     extent: [usize; 2],
@@ -73,10 +79,22 @@ impl SamplePlan {
                 mc::get_v_filter(i32::from(phase[1]), mode as i32, h as usize),
             ],
         };
+        let first_blend = if leg.is_some() && block.cwp_weight != CWP_EQUAL {
+            let weight = block.cwp_weight;
+            if !CWP_WEIGHTING_FACTOR.iter().any(|row| row.contains(&weight)) {
+                return None;
+            }
+            CompoundBlend::Cwp {
+                weight,
+                inherited: block.skip_mode,
+            }
+        } else {
+            CompoundBlend::EqualAverage
+        };
         Some(Self {
             bit_depth,
             leg,
-            mask: None,
+            first_blend,
             origin,
             phase,
             extent,
@@ -94,13 +112,15 @@ impl SamplePlan {
     /// Reference order (0 or 1) and effective blend, None for a single prediction.
     pub fn compound_input(&self) -> Option<(u8, CompoundBlend)> {
         let leg = self.leg?;
-        let blend = match self.mask {
-            None => CompoundBlend::EqualAverage,
-            Some(mask) => {
-                let first = mask / 32;
-                let weight = if leg == 0 { first } else { 2 - first };
-                CompoundBlend::ImplicitMask { weight }
+        let blend = match (leg, self.first_blend) {
+            (1, CompoundBlend::ImplicitMask { weight }) => {
+                CompoundBlend::ImplicitMask { weight: 2 - weight }
             }
+            (1, CompoundBlend::Cwp { weight, inherited }) => CompoundBlend::Cwp {
+                weight: 16 - weight,
+                inherited,
+            },
+            (_, blend) => blend,
         };
         Some((leg, blend))
     }
@@ -122,8 +142,10 @@ impl SamplePlan {
             width,
             height,
         );
-        self.mask = Some(mask[0]);
-        other.mask = self.mask;
+        self.first_blend = CompoundBlend::ImplicitMask {
+            weight: mask[0] / 32,
+        };
+        other.first_blend = self.first_blend;
     }
 
     /// Horizontal and vertical phases in sixteenths of a component sample.
@@ -277,7 +299,7 @@ impl SamplePlan {
             fractional_bits: mc::intermediate_bits(bd) as u8,
             bit_depth: self.bit_depth,
             leg,
-            mask: self.mask,
+            first_blend: self.first_blend,
         })
     }
 }
@@ -289,7 +311,7 @@ pub struct PreparedSample {
     fractional_bits: u8,
     bit_depth: u8,
     leg: u8,
-    mask: Option<u8>,
+    first_blend: CompoundBlend,
 }
 
 impl PreparedSample {
@@ -307,7 +329,7 @@ impl PreparedSample {
     pub fn combine(self, other: Self) -> Option<u16> {
         if (self.leg, other.leg) != (0, 1)
             || self.bit_depth != other.bit_depth
-            || self.mask != other.mask
+            || self.first_blend != other.first_blend
         {
             return None;
         }
@@ -322,9 +344,14 @@ impl PreparedSample {
         let mut dst = [BD::Pixel::default()];
         let raw = |p: Self| i16::try_from(p.interpolated - mc::prep_bias(bd)).ok();
         let (a, b) = ([raw(self)?], [raw(other)?]);
-        match self.mask {
-            Some(mask) => mc::mask_fn(bd, &mut dst, 1, &a, &b, 1, 1, &[mask]),
-            None => mc::avg(bd, &mut dst, 1, &a, &b, 1, 1),
+        match self.first_blend {
+            CompoundBlend::ImplicitMask { weight } => {
+                mc::mask_fn(bd, &mut dst, 1, &a, &b, 1, 1, &[weight * 32])
+            }
+            CompoundBlend::Cwp { weight, .. } => {
+                mc::w_avg(bd, &mut dst, 1, &a, &b, 1, 1, i32::from(weight))
+            }
+            CompoundBlend::EqualAverage => mc::avg(bd, &mut dst, 1, &a, &b, 1, 1),
         }
         Some(dst[0].as_u16())
     }
@@ -355,6 +382,32 @@ impl Axis {
 }
 
 #[test]
+fn signed_cwp_extrapolates_before_clipping() {
+    for bit_depth in [8, 10] {
+        let max = (1 << bit_depth) - 1;
+        let sample = |leg, weight, value: i32| PreparedSample {
+            bit_depth,
+            leg,
+            interpolated: value << 4,
+            fractional_bits: 4,
+            first_blend: CompoundBlend::Cwp {
+                weight,
+                inherited: false,
+            },
+        };
+        for (x, y, expected) in [(88, 115, 122), (max, 0, 0), (0, max, max)] {
+            let a = sample(0, -4, x);
+            let b = sample(1, -4, y);
+            let c = sample(0, 20, y);
+            let d = sample(1, 20, x);
+            assert_eq!(a.combine(b), Some(expected as u16));
+            assert_eq!(c.combine(d), a.combine(b));
+            assert_eq!(a.combine(d), None);
+        }
+    }
+}
+
+#[test]
 fn bilinear_reads_only_two_positions_per_fractional_axis() {
     for (phase, weights, expected) in [
         ([4, 0], &[[48, 64], [16, 64]][..], 200),
@@ -364,7 +417,7 @@ fn bilinear_reads_only_two_positions_per_fractional_axis() {
         let plan = SamplePlan {
             bit_depth: 10,
             leg: None,
-            mask: None,
+            first_blend: CompoundBlend::EqualAverage,
             origin: [0, 0],
             phase,
             extent: [2, 2],

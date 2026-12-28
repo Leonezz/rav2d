@@ -76,9 +76,12 @@ pub struct Block {
     pub interpolation_filter: Option<FilterMode>,
     /// Local inter references only. Neither IBC nor TIP names a normal slot.
     pub references: [Option<BlockReference>; 2],
+    // Effective signed first weight for compound MC, including skip_mode
+    // inheritance. Only expose it through the per-plane eligibility check.
+    cwp_weight: i8,
 }
 
-// Keep the selector in existing padding, including on 32-bit targets.
+// Keep the filter and weight in existing padding, including on 32-bit targets.
 const _: () = assert!(size_of::<Block>() <= 64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,15 +191,18 @@ impl BlockMap {
         Some((block, plan))
     }
 
-    /// Two unscaled translations with a plain average or implicit border
-    /// mask (§7.13.3.14). The same plane, filtering and residual checks
+    /// Two unscaled translations with plain averaging, an implicit border
+    /// mask or signed CWP (§7.13.3.14). The plane, filtering and residual checks
     /// as [Self::sample_at] apply. Prepare both inputs, including one with
     /// zero weight, before combining. Excludes wedge and difference masks,
-    /// unequal CWP weights, refinement and split prediction units.
+    /// refinement and split prediction units.
     pub fn compound_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, [SamplePlan; 2])> {
         let (block, mut first, masked) = self.input_at(plane, x, y, Some(0))?;
         let (_, mut second, _) = self.input_at(plane, x, y, Some(1))?;
         if masked {
+            if block.cwp_weight != crate::decode::CWP_EQUAL {
+                return None;
+            }
             first.apply_implicit_mask(&mut second);
         }
         Some((block, [first, second]))
@@ -329,6 +335,7 @@ impl Capture {
             inter_mode: compound_mode,
             interpolation_filter: None,
             references: [None; 2],
+            cwp_weight: crate::decode::CWP_EQUAL,
         };
         let result = block
             .read_prediction(seq, frame, b, bru_copy, builder)
@@ -554,6 +561,9 @@ impl Block {
         };
         if self.prediction == Inter {
             use FilterMode::*;
+            if self.references[1].is_some() {
+                self.cwp_weight = inter.cwp_idx;
+            }
             self.interpolation_filter = [Regular8Tap, Smooth8Tap, Sharp8Tap, Bilinear]
                 .get(inter.filter as usize)
                 .copied();
