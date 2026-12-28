@@ -364,22 +364,18 @@ impl<'a> MsacContext<'a> {
         self.cnt
     }
 
-    pub fn check_trailing_bits(&self) -> bool {
-        let n_bits = -(self.cnt + 14);
-        debug_assert!(n_bits <= 0);
-        let n_bytes = (n_bits + 7) >> 3;
-        let p = (self.buf_pos as i32 + n_bytes) as usize;
-        let pattern: i32 = 128 >> ((n_bits - 1) & 7);
-        let mask = (2 * pattern - 1) as u8;
-        if (self.buf[p - 1] & mask) != pattern as u8 {
-            return true;
-        }
-        for i in p..self.buf.len() {
-            if self.buf[i] != 0 {
-                return true;
-            }
-        }
-        false
+    /// §8.2.4 allows at most 14 bits of symbol overread. The decoder
+    /// starts at -15, so cnt + 14 counts buffered bits after the marker.
+    pub fn valid_trailing_bits(&self) -> bool {
+        let Ok(after) = usize::try_from(self.cnt + 14) else {
+            return false;
+        };
+        let Some(index) = self.buf_pos.checked_sub(1 + after / 8) else {
+            return false;
+        };
+        let marker = 1u8 << (after % 8);
+        self.buf[index] & (marker | (marker - 1)) == marker
+            && self.buf[index + 1..].iter().all(|&byte| byte == 0)
     }
 }
 
@@ -408,11 +404,29 @@ mod tests {
     }
 
     #[test]
-    fn test_check_trailing_bits_valid() {
-        let mut data = vec![0x00; 16];
-        data[10] = 0x80;
-        let s = MsacContext::new(&data, true);
-        let _result = s.check_trailing_bits();
+    fn tile_exit_checks_the_marker_and_all_padding_after_refill() {
+        for bits in 0..=79 {
+            let mut data = [0; 16];
+            let valid = |bytes: &[u8]| {
+                let mut s = MsacContext::new(bytes, true);
+                for _ in 0..bits {
+                    s.decode_bool_bypass();
+                }
+                s.valid_trailing_bits()
+            };
+            assert!(!valid(&data));
+            data[bits / 8] = 0x80 >> (bits % 8);
+            assert!(valid(&data));
+            assert!(valid(&data[..=bits / 8]));
+            assert!(!valid(&data[..bits / 8]));
+            data[15] = 1;
+            assert!(!valid(&data));
+            if bits % 8 != 7 {
+                data[15] = 0;
+                data[bits / 8] |= 1;
+                assert!(!valid(&data));
+            }
+        }
     }
 
     #[test]

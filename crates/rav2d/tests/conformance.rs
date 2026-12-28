@@ -3428,6 +3428,43 @@ fn bit_exact_high_chroma_bridge_planes() {
 }
 
 #[test]
+fn each_coded_tile_must_end_at_its_own_symbol_marker() {
+    use rav2d::{Data, Decoder, Rav2dError, Settings};
+
+    // AVM 1.0.0. The key in bru-groups has no BRU syntax: two groups of
+    // two ordinary tiles, the last one in each group implicitly sized.
+    // The other keys exercise both high-chroma layouts and sample sizes.
+    for (key, ends) in [
+        (
+            &include_bytes!("data/bru-groups.obu")[..98],
+            &[52, 65, 85, 98][..],
+        ),
+        (&include_bytes!("data/edge-422.obu")[..], &[45][..]),
+        (&include_bytes!("data/large-444-10bit.obu")[..], &[55][..]),
+    ] {
+        for n_threads in [1, 4] {
+            let mut d = Decoder::open(&Settings {
+                n_threads,
+                apply_grain: false,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut decode = |bytes: &[u8]| {
+                d.send_data(Some(Data::wrap(bytes.to_vec()))).unwrap();
+                d.get_picture().map(|pic| rav2d_picture_planes(&pic).planes)
+            };
+            let expected = decode(key).unwrap();
+            for &end in ends {
+                let mut bad = key.to_vec();
+                bad[end - 1] ^= 1;
+                assert!(matches!(decode(&bad), Err(Rav2dError::InvalidData)));
+                assert_eq!(decode(key).unwrap(), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn bru_continuations_keep_the_first_header_and_all_activation_bits() {
     use rav2d::{Data, Decoder, Rav2dError, Settings};
     let bytes = std::fs::read(data("bru-groups.obu")).unwrap();

@@ -3667,13 +3667,10 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
                         by += sb_step;
                     }
                 }
-                // §8.2.4 includes inactive tiles, even if all SB syntax
-                // was inferred and the first bit is the exit marker.
-                if frame_hdr.bru.is_some()
-                    && msacs
-                        .iter()
-                        .any(|s| s.cnt() < -14 || s.check_trailing_bits())
-                {
+                // §5.19, §8.2.4: exit_symbol() closes every coded tile,
+                // including an inactive BRU tile with no coded symbols.
+                // A whole-frame TIP only synthesizes prediction blocks.
+                if !is_tip && !msacs.iter().all(MsacContext::valid_trailing_bits) {
                     return Err(());
                 }
                 // Return the MSAC buffers to the tile states.
