@@ -4533,9 +4533,19 @@ fn reconstruct_and_store(
     // ---- Reference-frame setup (decode.c:5406-5443) ------------------------
     // Validate each signalled reference, share its picture into `fc.refp[i]`,
     // and compute its scale and global warp eligibility.
-    let mut ref_coded_width = [0i32; 7];
+    // AV2 §5.18.2 defines only the first NumTotalRefs entries. The
+    // remaining array cells are padding, not references to slot zero.
+    let active_refs = usize::from(frame_hdr.n_ref_frames);
+    let mut ref_coded_width = [0i32; crate::headers::REFS_PER_FRAME];
+    if active_refs > ref_coded_width.len()
+        || (is_inter_or_switch
+            && frame_hdr.primary_ref_frame != crate::headers::PRIMARY_REF_NONE
+            && usize::from(frame_hdr.primary_ref_frame) >= active_refs)
+    {
+        return Err(Rav2dError::InvalidData);
+    }
     if is_inter_or_switch {
-        for i in 0..7 {
+        for i in 0..active_refs {
             let refidx = frame_hdr.refidx[i] as usize;
             let rp = &c.refs[refidx].p;
             let rpic = rp.pic.as_ref();
@@ -4641,7 +4651,7 @@ fn reconstruct_and_store(
         if is_inter_or_switch {
             let poc = frame_hdr.display_order_hint;
             let mut furthest_future_refidx: i32 = -2;
-            for i in 0..7 {
+            for i in 0..active_refs {
                 let rpoc = fc.refp[i]
                     .frame_hdr
                     .as_ref()
@@ -4673,7 +4683,7 @@ fn reconstruct_and_store(
         if frame_hdr.use_ref_frame_mvs != 0 {
             let bw = ((frame_hdr.width + 7) >> 3) << 1;
             let bh = ((frame_hdr.height + 7) >> 3) << 1;
-            for i in 0..7 {
+            for i in 0..active_refs {
                 let refidx = frame_hdr.refidx[i] as usize;
                 let ref_w = ((ref_coded_width[i] + 7) >> 3) << 1;
                 let ref_h = ((fc.refp[i].pic.as_ref().map(|p| p.p.h).unwrap_or(0) + 7) >> 3) << 1;
