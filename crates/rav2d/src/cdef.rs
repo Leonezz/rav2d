@@ -937,9 +937,9 @@ pub fn cdef_brow<BD: BitDepth>(
 
                     let bx_mask = 3u16 << (bx & 14);
                     let y_lossless = ((y_ll0 | y_ll1) & bx_mask) != 0;
-                    let uvbx_mask = (3u16 >> ss_hor) << ((bx & 14) >> ss_hor);
-                    let uv_lossless = ((uv_ll0 | uv_ll1) & uvbx_mask) != 0;
-                    if (noskip_full & bx_mask) == 0 || (y_lossless && uv_lossless) {
+                    // §7.18.1: a lossless Y cell disables CDEF for all planes
+                    // of this 8x8, even when SDP assigns UV a lossy segment.
+                    if (noskip_full & bx_mask) == 0 || y_lossless {
                         prev_flag = 0;
                         edges |= CDEF_HAVE_LEFT;
                         b_y += 8;
@@ -997,7 +997,7 @@ pub fn cdef_brow<BD: BitDepth>(
                     let bot_y = b_y + 8 * y_ls;
                     if y_pri_lvl != 0 {
                         let adj = adjust_strength(y_pri_lvl, variance);
-                        if (adj != 0 || y_sec_lvl != 0) && !y_lossless {
+                        if adj != 0 || y_sec_lvl != 0 {
                             cdef_filter_block(
                                 bd,
                                 y,
@@ -1017,7 +1017,7 @@ pub fn cdef_brow<BD: BitDepth>(
                                 edges,
                             );
                         }
-                    } else if y_sec_lvl != 0 && !y_lossless {
+                    } else if y_sec_lvl != 0 {
                         cdef_filter_block(
                             bd,
                             y,
@@ -1038,6 +1038,8 @@ pub fn cdef_brow<BD: BitDepth>(
                         );
                     }
 
+                    let uvbx_mask = (3u16 >> ss_hor) << ((bx & 14) >> ss_hor);
+                    let uv_lossless = ((uv_ll0 | uv_ll1) & uvbx_mask) != 0;
                     if uv_lvl != 0 && have_chroma && !uv_lossless {
                         let uvdir = if uv_pri_lvl != 0 {
                             uv_dir[dir] as usize
@@ -1370,6 +1372,72 @@ mod tests {
         assert_eq!(tmp[o], 100);
         assert_eq!(tmp[o - 1], i16::MIN);
         assert_eq!(tmp[o - tmp_stride], i16::MIN);
+    }
+
+    #[test]
+    fn test_cdef_lossless_segments_by_plane() {
+        use crate::headers::PixelLayout::{I420, I422, I444};
+        use crate::lf_mask::FilterTiles;
+
+        // Three adjacent 8x8s. SDP can give Y and UV different segments.
+        // Put an impulse in each plane so a missing filter is observable too.
+        let impulses = |w: usize, h: usize| {
+            let mut plane = vec![128u8; 3 * w * h];
+            for i in 0..3 {
+                plane[2 * (3 * w) + i * w + 2] = 124;
+            }
+            plane
+        };
+        let frame = crate::FrameHeader::default();
+        for (layout, cw, ch) in [(I420, 4, 4), (I422, 4, 8), (I444, 8, 8)] {
+            let mut ll_y = [[[0u16; 4]; 64]];
+            let mut ll_uv = [[[0u16; 4]; 64]];
+            ll_y[0][1][0] = 1 << 1; // lower right 4x4 of the first block
+            ll_uv[0][ch / 4 - 1][0] = 1 << (2 * cw / 4 - 1); // last UV cell of the second
+            for on_skip_tx in [false, true] {
+                let p = CdefBrowParams {
+                    tiles: FilterTiles::new(&Default::default(), &frame),
+                    bw: 6,
+                    bh: 2,
+                    damping: 5,
+                    layout,
+                    on_skip_tx,
+                    cdef_on: true,
+                    mask_cdef_idx: &[[0; 16]],
+                    mask_noskip: &[[[0b1111; 4]; 32]], // third block skips transforms
+                    y_strength: &[3],
+                    uv_strength: &[3],
+                    any_lossless: true,
+                    mask_ll_y: &ll_y,
+                    mask_ll_uv: &ll_uv,
+                    ccso: None,
+                };
+                let mut y = impulses(8, 8);
+                let mut u = impulses(cw, ch);
+                let mut v = u.clone();
+                cdef_brow_8bpc(
+                    &mut y,
+                    &mut u,
+                    &mut v,
+                    &p,
+                    24,
+                    (3 * cw) as isize,
+                    &mut Default::default(),
+                    &mut 0,
+                    0,
+                    2,
+                    0,
+                    true,
+                );
+                let filtered = |plane: &[u8], w: usize| {
+                    [0, 1, 2].map(|i| plane[2 * (3 * w) + i * w + 2] != 124)
+                };
+                assert_eq!(filtered(&y, 8), [false, true, on_skip_tx], "{layout:?}");
+                for uv in [u, v] {
+                    assert_eq!(filtered(&uv, cw), [false, false, on_skip_tx], "{layout:?}");
+                }
+            }
+        }
     }
 
     fn make_cdef_test_bufs(
