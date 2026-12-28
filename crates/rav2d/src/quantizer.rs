@@ -1768,6 +1768,100 @@ fn untriangle(src: &[u8], sz: usize) -> Vec<u8> {
     dst
 }
 
+const NUM_CUSTOM_QMS: usize = 15;
+
+/// Transposed coefficient order used by the entropy/reconstruction pass.
+/// Only the four small transforms accept user weights (§7.14.4).
+#[derive(Clone)]
+struct UserPlane {
+    tx4x4: [u8; 16],
+    tx8x8: [u8; 64],
+    tx4x8: [u8; 32],
+    tx8x4: [u8; 32],
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct UserMatrices {
+    planes: [[Option<Box<UserPlane>>; 3]; NUM_CUSTOM_QMS],
+}
+
+impl crate::data::Data {
+    /// Attach a resolved §5.13 level to a packet containing one coded picture.
+    /// The caller provides raster-order weights by (width, height), row and
+    /// column, including the §7.14.4 subsampling for 4x4. The decoder keeps
+    /// these tables only for this input, independently of reference slots.
+    pub fn set_quantizer_matrix(
+        &mut self,
+        level: u8,
+        plane: u8,
+        mut weight: impl FnMut((usize, usize), usize, usize) -> Option<u8>,
+    ) -> Result<(), crate::Rav2dError> {
+        use crate::Rav2dError::InvalidParam;
+        if usize::from(level) >= NUM_CUSTOM_QMS || plane >= 3 {
+            return Err(InvalidParam);
+        }
+        let mut fill = |cols, rows, dst: &mut [u8]| -> Result<(), crate::Rav2dError> {
+            for (i, elem) in dst.iter_mut().enumerate() {
+                *elem = weight((cols, rows), i % rows, i / rows)
+                    .filter(|&v| v != 0)
+                    .ok_or(InvalidParam)?;
+            }
+            Ok(())
+        };
+        let mut matrix = UserPlane {
+            tx4x4: [0; 16],
+            tx8x8: [0; 64],
+            tx4x8: [0; 32],
+            tx8x4: [0; 32],
+        };
+        fill(4, 4, &mut matrix.tx4x4)?;
+        fill(8, 8, &mut matrix.tx8x8)?;
+        fill(4, 8, &mut matrix.tx4x8)?;
+        fill(8, 4, &mut matrix.tx8x4)?;
+        let matrices = std::sync::Arc::make_mut(self.user_qm.get_or_insert_default());
+        matrices.planes[usize::from(level)][usize::from(plane)] = Some(Box::new(matrix));
+        Ok(())
+    }
+}
+
+impl crate::headers::FhQuantQm {
+    /// §7.14.4 selects a segment's matrix for transforms up to 8x8.
+    /// Larger transforms always use set zero and the built-in table.
+    pub(crate) fn matrix<'a>(
+        &self,
+        user: Option<&'a UserMatrices>,
+        tx: usize,
+        segment: usize,
+        plane: usize,
+    ) -> Option<&'a [u8]> {
+        if self.enabled == 0 {
+            return None;
+        }
+        let small = tx == TxfmSize::Tx4x4 as usize
+            || tx == TxfmSize::Tx8x8 as usize
+            || tx == RectTxfmSize::Rtx4x8 as usize
+            || tx == RectTxfmSize::Rtx8x4 as usize;
+        let set = if small {
+            usize::from(self.index[segment]?)
+        } else {
+            0
+        };
+        let level = usize::from([&self.y, &self.u, &self.v][plane][set]);
+        if level >= NUM_CUSTOM_QMS {
+            return None;
+        }
+        if small && let Some(m) = user.and_then(|u| u.planes[level][plane].as_deref()) {
+            return Some(match tx {
+                x if x == TxfmSize::Tx4x4 as usize => &m.tx4x4,
+                x if x == TxfmSize::Tx8x8 as usize => &m.tx8x8,
+                x if x == RectTxfmSize::Rtx4x8 as usize => &m.tx4x8,
+                _ => &m.tx8x4,
+            });
+        }
+        qm_tables().get(level, usize::from(plane != 0), tx)
+    }
+}
+
 /// All derived quantizer matrix tables, produced by [`init_qm_tables`].
 pub struct QmTables {
     // Derived tables at various sizes
@@ -1924,6 +2018,84 @@ pub fn init_qm_tables() -> QmTables {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_matrices_follow_segment_and_plane_in_transposed_order() {
+        let mut data = crate::Data::wrap(vec![0]);
+        data.set_quantizer_matrix(13, 1, |(w, _), row, col| Some((1 + row * w + col) as u8))
+            .unwrap();
+        let mut q = crate::headers::FhQuantQm {
+            enabled: 1,
+            num: 2,
+            y: [3, 15, 0, 0],
+            u: [4, 13, 0, 0],
+            v: [4, 13, 0, 0],
+            ..Default::default()
+        };
+        q.index[0] = Some(1);
+        q.index[1] = Some(0);
+        let get = |tx, seg, plane| q.matrix(data.user_qm.as_deref(), tx, seg, plane);
+        for (tx, w, h) in [
+            (TxfmSize::Tx4x4 as usize, 4, 4),
+            (TxfmSize::Tx8x8 as usize, 8, 8),
+            (RectTxfmSize::Rtx4x8 as usize, 4, 8),
+            (RectTxfmSize::Rtx8x4 as usize, 8, 4),
+        ] {
+            let weights = get(tx, 0, 1).unwrap();
+            assert_eq!(weights.len(), w * h);
+            for col in 0..w {
+                for row in 0..h {
+                    assert_eq!(usize::from(weights[col * h + row]), 1 + row * w + col);
+                }
+            }
+            assert_eq!(get(tx, 0, 0), None); // level 15
+            assert_eq!(get(tx, 2, 1), None); // lossless segment
+            assert_eq!(get(tx, 1, 1), qm_tables().get(4, 1, tx));
+            assert_eq!(get(tx, 0, 2), qm_tables().get(13, 1, tx));
+        }
+        // One long axis is enough to require the first set's built-in matrix.
+        for tx in [TxfmSize::Tx16x16 as usize, RectTxfmSize::Rtx4x16 as usize] {
+            assert_eq!(get(tx, 0, 1), qm_tables().get(4, 1, tx));
+        }
+    }
+
+    #[test]
+    fn user_matrices_are_owned_by_one_input_and_updates_are_atomic() {
+        let mut packet = crate::Data::wrap(vec![0, 1]);
+        for (level, plane) in [(15, 0), (14, 3)] {
+            assert!(
+                packet
+                    .set_quantizer_matrix(level, plane, |_, _, _| Some(1))
+                    .is_err()
+            );
+        }
+        assert!(packet.user_qm.is_none());
+        packet
+            .set_quantizer_matrix(1, 0, |_, _, _| Some(7))
+            .unwrap();
+        let original = packet.clone();
+        packet.consume(1);
+        assert!(
+            packet
+                .set_quantizer_matrix(1, 0, |_, _, col| Some(if col == 7 { 0 } else { 5 }))
+                .is_err()
+        );
+        assert!(packet.set_quantizer_matrix(1, 0, |_, _, _| None).is_err());
+        fn first(data: &crate::Data) -> u8 {
+            data.user_qm.as_ref().unwrap().planes[1][0]
+                .as_ref()
+                .unwrap()
+                .tx4x4[0]
+        }
+        assert_eq!(first(&packet), 7);
+        packet
+            .set_quantizer_matrix(1, 0, |_, _, _| Some(29))
+            .unwrap();
+        assert_eq!((first(&original), first(&packet)), (7, 29));
+        packet.consume(1);
+        assert!(packet.user_qm.is_none());
+        assert_eq!(first(&original), 7);
+    }
 
     #[test]
     fn test_segment_and_plane_clipping() {

@@ -70,12 +70,14 @@ pub struct Data {
     offset: usize,
     len: usize,
     pub props: DataProps,
+    pub(crate) user_qm: Option<Arc<crate::quantizer::UserMatrices>>,
 }
 
 impl Data {
     pub fn new() -> Self {
         Self {
             buf: None,
+            user_qm: None,
             offset: 0,
             len: 0,
             props: DataProps::new(),
@@ -88,6 +90,7 @@ impl Data {
         }
         let buf = vec![0u8; size];
         Some(Self {
+            user_qm: None,
             buf: Some(Arc::new(buf)),
             offset: 0,
             len: size,
@@ -101,6 +104,7 @@ impl Data {
     pub fn wrap(data: Vec<u8>) -> Self {
         let len = data.len();
         Self {
+            user_qm: None,
             buf: Some(Arc::new(data)),
             offset: 0,
             len,
@@ -148,6 +152,7 @@ impl Data {
 
     pub fn unref(&mut self) {
         self.buf = None;
+        self.user_qm = None;
         self.offset = 0;
         self.len = 0;
         self.props = DataProps::new();

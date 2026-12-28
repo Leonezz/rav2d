@@ -373,7 +373,7 @@ impl Decoder {
                 Some(d) => d,
                 None => break,
             };
-            match obu::parse_obus(&mut self.ctx, data) {
+            match obu::parse_obus(&mut self.ctx, data, self.input.user_qm.as_ref()) {
                 Ok(consumed) => {
                     assert!(consumed <= self.input.len());
                     self.input.consume(consumed);

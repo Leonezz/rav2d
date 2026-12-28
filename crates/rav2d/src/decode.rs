@@ -230,7 +230,6 @@ pub fn decode_frame_init(
     a: &mut Vec<BlockContext>,
     a_sz: &mut i32,
     dq: &mut [[[u32; 2]; 3]; MAX_SEGMENTS],
-    qm: &mut [[Option<Vec<u8>>; 3]; crate::levels::N_RECT_TX_SIZES],
     absrefdist: &[u8; 7],
     sb256w: i32,
     sb256h: i32,
@@ -295,20 +294,6 @@ pub fn decode_frame_init(
     lf.re_sz = re_sz;
 
     init_quant_tables(frame_hdr, seq_hdr, frame_hdr.quant.yac as i32, dq);
-
-    if frame_hdr.quant.qm.enabled == 0 {
-        *qm = Default::default();
-    } else {
-        // decode.c: f->qm[tx][pl] = dav2d_qm_tbl[level][pl != 0][tx]; level 15
-        // is the flat matrix, which is no table at all.
-        let tables = crate::quantizer::qm_tables();
-        let q = &frame_hdr.quant.qm;
-        for (tx, row) in qm.iter_mut().enumerate() {
-            row[0] = tables.get(q.y[0] as usize, 0, tx).map(<[u8]>::to_vec);
-            row[1] = tables.get(q.u[0] as usize, 1, tx).map(<[u8]>::to_vec);
-            row[2] = tables.get(q.v[0] as usize, 1, tx).map(<[u8]>::to_vec);
-        }
-    }
 
     if n_tc > 1 {
         let keyframe = frame_hdr.is_key_or_intra();
@@ -2198,7 +2183,7 @@ impl SbFrameInfo {
 /// Read-only per-frame reconstruction scalars (shared ref).
 pub struct ReconFrameCtx<'a> {
     pub dq: &'a [[[u32; 2]; 3]; crate::headers::MAX_SEGMENTS],
-    pub qm: &'a [[Option<Vec<u8>>; 3]; crate::levels::N_RECT_TX_SIZES],
+    pub user_qm: Option<&'a crate::quantizer::UserMatrices>,
     pub y_stride_px: usize,
     pub uv_stride_px: usize,
     pub y_h: usize,
@@ -2947,7 +2932,7 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
         skip_mode_refs,
         cur_pic,
         dq,
-        qm,
+        user_qm,
         bitdepth_max,
         ss_hor,
         ss_ver,
@@ -3045,7 +3030,7 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
     let masks = crate::wedge::init_masks();
     let recon_frame = ReconFrameCtx {
         dq: &*dq,
-        qm: &*qm,
+        user_qm: user_qm.as_deref(),
         y_stride_px,
         uv_stride_px,
         y_h,
@@ -4244,7 +4229,6 @@ pub fn decode_frame(
         &mut fc.a,
         &mut fc.a_sz,
         &mut fc.dq,
-        &mut fc.qm,
         &fc.absrefdist,
         fc.sb256w,
         fc.sb256h,
@@ -4334,13 +4318,20 @@ fn global_warp_allowed(header: &FrameHeader, index: usize) -> bool {
 /// and dispatch to `decode_frame`. Picture allocation, reference-frame setup and
 /// output queueing are added with reconstruction (M1) and inter support (M3);
 /// this currently exercises the entropy/parse pass end-to-end.
-pub fn submit_frame(c: &mut crate::internal::DecoderContext, n_tc: i32) -> Result<(), ()> {
+pub fn submit_frame(
+    c: &mut crate::internal::DecoderContext,
+    n_tc: i32,
+    user_qm: Option<std::sync::Arc<crate::quantizer::UserMatrices>>,
+) -> Result<(), ()> {
     use crate::headers::PixelLayout;
 
     let seq_hdr = c.seq_hdr.clone().ok_or(())?;
     let frame_hdr = c.frame_hdr.clone().ok_or(())?;
 
-    let mut fc = crate::internal::FrameContext::default();
+    let mut fc = crate::internal::FrameContext {
+        user_qm,
+        ..Default::default()
+    };
 
     let sb128 = frame_hdr.sb128 as i32;
     let layout = seq_hdr.layout;
@@ -11094,7 +11085,11 @@ fn inter_residual_tx_8bpc<BD: crate::pixel::BitDepth>(
         (cbi.eob[pl] as i32, (raw >> 8) as i32, (raw & 0xff) as u32)
     } else {
         let dq_tbl = recon.dq_active[seg_id][pl];
-        let qm_ref: Option<&[u8]> = recon.frame.qm[tx][pl].as_deref();
+        let qm_ref = recon
+            .frm_hdr
+            .quant
+            .qm
+            .matrix(recon.frame.user_qm, tx, seg_id, pl);
         let params = crate::recon::DecodeCoefParams {
             tx,
             bs: b.bs as usize,
@@ -11429,7 +11424,12 @@ fn inter_chroma_residual_8bpc<BD: crate::pixel::BitDepth>(
                         -1i32
                     } else {
                         let dq_tbl = recon.dq_active[seg_id][1 + pl];
-                        let qm_ref: Option<&[u8]> = recon.frame.qm[uvtx][1 + pl].as_deref();
+                        let qm_ref = recon.frm_hdr.quant.qm.matrix(
+                            recon.frame.user_qm,
+                            uvtx,
+                            seg_id,
+                            1 + pl,
+                        );
                         let params = crate::recon::DecodeCoefParams {
                             tx: uvtx,
                             // Chroma coefficient decode keys its skip context on the
@@ -16537,7 +16537,12 @@ fn recon_b_intra_chroma_phase<BD: crate::pixel::BitDepth>(
                     cf_slot[..tu_n].fill(0);
 
                     let dq_tbl = recon.dq_active[seg_id][1 + pl];
-                    let qm_ref: Option<&[u8]> = recon.frame.qm[uvtx][1 + pl].as_deref();
+                    let qm_ref =
+                        recon
+                            .frm_hdr
+                            .quant
+                            .qm
+                            .matrix(recon.frame.user_qm, uvtx, seg_id, 1 + pl);
 
                     let acoef = &a.ccoef[pl][(cbx4 + x as usize)..];
                     let lcoef = &l.ccoef[pl][(cby4 + y as usize)..];
@@ -17352,7 +17357,11 @@ fn recon_b_luma_tx<BD: crate::pixel::BitDepth>(
     } else {
         let dq_seg = b.seg_id as usize;
         let dq_tbl = recon.dq_active[dq_seg][0]; // plane 0 (luma)
-        let qm_ref: Option<&[u8]> = recon.frame.qm[tx][0].as_deref();
+        let qm_ref = recon
+            .frm_hdr
+            .quant
+            .qm
+            .matrix(recon.frame.user_qm, tx, dq_seg, 0);
 
         let params = crate::recon::DecodeCoefParams {
             tx,
@@ -19253,10 +19262,9 @@ mod tests {
             let mut __tcf = vec![0i32; 64 * 64];
             let mut __tcoef = crate::cdf::CdfCoefContext::default();
             let __dq = [[[0u32; 2]; 3]; crate::headers::MAX_SEGMENTS];
-            let __qm: [[Option<Vec<u8>>; 3]; crate::levels::N_RECT_TX_SIZES] = Default::default();
             let $rf = ReconFrameCtx {
                 dq: &__dq,
-                qm: &__qm,
+                user_qm: None,
                 y_stride_px: 64,
                 uv_stride_px: 64,
                 y_h: 64,
@@ -20252,7 +20260,6 @@ mod tests {
         let mut a = Vec::new();
         let mut a_sz = 0i32;
         let mut dq = [[[0u32; 2]; 3]; MAX_SEGMENTS];
-        let mut qm: [[Option<Vec<u8>>; 3]; crate::levels::N_RECT_TX_SIZES] = Default::default();
         let absrefdist = [0u8; 7];
 
         decode_frame_init(
@@ -20265,7 +20272,6 @@ mod tests {
             &mut a,
             &mut a_sz,
             &mut dq,
-            &mut qm,
             &absrefdist,
             2,
             2,
@@ -20292,7 +20298,6 @@ mod tests {
         let mut a = Vec::new();
         let mut a_sz = 0i32;
         let mut dq = [[[0u32; 2]; 3]; MAX_SEGMENTS];
-        let mut qm: [[Option<Vec<u8>>; 3]; crate::levels::N_RECT_TX_SIZES] = Default::default();
         let absrefdist = [0u8; 7];
 
         decode_frame_init(
@@ -20305,7 +20310,6 @@ mod tests {
             &mut a,
             &mut a_sz,
             &mut dq,
-            &mut qm,
             &absrefdist,
             4,
             4,
@@ -20333,7 +20337,6 @@ mod tests {
         let mut a = Vec::new();
         let mut a_sz = 0i32;
         let mut dq = [[[0u32; 2]; 3]; MAX_SEGMENTS];
-        let mut qm: [[Option<Vec<u8>>; 3]; crate::levels::N_RECT_TX_SIZES] = Default::default();
         let absrefdist = [0u8; 7];
 
         decode_frame_init(
@@ -20346,7 +20349,6 @@ mod tests {
             &mut a,
             &mut a_sz,
             &mut dq,
-            &mut qm,
             &absrefdist,
             2,
             2,
@@ -20371,7 +20373,6 @@ mod tests {
         let mut a = Vec::new();
         let mut a_sz = 0i32;
         let mut dq = [[[0u32; 2]; 3]; MAX_SEGMENTS];
-        let mut qm: [[Option<Vec<u8>>; 3]; crate::levels::N_RECT_TX_SIZES] = Default::default();
         let absrefdist = [0u8; 7];
 
         decode_frame_init(
@@ -20384,7 +20385,6 @@ mod tests {
             &mut a,
             &mut a_sz,
             &mut dq,
-            &mut qm,
             &absrefdist,
             2,
             2,
@@ -20409,7 +20409,6 @@ mod tests {
         let mut a = Vec::new();
         let mut a_sz = 0i32;
         let mut dq = [[[0u32; 2]; 3]; MAX_SEGMENTS];
-        let mut qm: [[Option<Vec<u8>>; 3]; crate::levels::N_RECT_TX_SIZES] = Default::default();
         let absrefdist = [0u8; 7];
 
         decode_frame_init(
@@ -20422,7 +20421,6 @@ mod tests {
             &mut a,
             &mut a_sz,
             &mut dq,
-            &mut qm,
             &absrefdist,
             3,
             2,

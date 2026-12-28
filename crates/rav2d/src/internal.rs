@@ -8,7 +8,7 @@ use crate::headers::{
     ContentInterpretation, ContentLightLevel, FilmGrainData, FrameHeader, MAX_SEGMENTS,
     MasteringDisplay, SequenceHeader, WarpedMotionParams,
 };
-use crate::levels::{Av2Block, BlockSize, N_RECT_TX_SIZES, RefPair};
+use crate::levels::{Av2Block, BlockSize, RefPair};
 use crate::lf_mask::{Av2Filter, Av2Restoration, Av2RestorationUnit};
 use crate::refmvs;
 
@@ -267,7 +267,7 @@ pub struct FrameContext {
     pub ss_hor: i32,
 
     pub dq: [[[u32; 2]; 3]; MAX_SEGMENTS],
-    pub qm: [[Option<Vec<u8>>; 3]; N_RECT_TX_SIZES],
+    pub user_qm: Option<Arc<crate::quantizer::UserMatrices>>,
 
     pub a: Vec<BlockContext>,
     pub a_sz: i32,

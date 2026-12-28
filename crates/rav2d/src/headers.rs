@@ -565,6 +565,8 @@ pub struct FhQuantQm {
     pub y: [u8; 4],
     pub u: [u8; 4],
     pub v: [u8; 4],
+    /// No selection for lossless segments or disabled matrices.
+    pub index: [Option<u8>; MAX_SEGMENTS],
 }
 
 #[derive(Debug, Clone, Copy, Default)]

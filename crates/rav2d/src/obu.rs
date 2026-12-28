@@ -1367,6 +1367,20 @@ pub fn parse_frame_hdr(
             hdr.segmentation.lossless[i] = (hdr.segmentation.qidx[i] == 0 && delta_lossless) as u8;
             hdr.all_lossless &= hdr.segmentation.lossless[i];
             hdr.any_lossless |= hdr.segmentation.lossless[i];
+            // §5.18.2: qm_index is absent for lossless segments and is
+            // inferred as zero when the frame has only one matrix set.
+            let qm = &mut hdr.quant.qm;
+            if qm.enabled != 0 && hdr.segmentation.lossless[i] == 0 {
+                let index = if qm.num == 1 {
+                    0
+                } else {
+                    gb.get_bits(1 + ulog2(u32::from(qm.num - 1))) as u8
+                };
+                if index >= qm.num {
+                    return Err(Rav2dError::InvalidData);
+                }
+                qm.index[i] = Some(index);
+            }
         }
 
         if hdr.all_lossless == 0 {
@@ -2686,7 +2700,11 @@ fn u32_to_obu_type(v: u32) -> Option<ObuType> {
     }
 }
 
-pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
+pub fn parse_obus(
+    c: &mut DecoderContext,
+    data: &[u8],
+    user_qm: Option<&Arc<crate::quantizer::UserMatrices>>,
+) -> Result<usize> {
     use crate::levels::ObuMetaType;
 
     let mut hdr_gb = GetBits::new(data);
@@ -2958,7 +2976,10 @@ pub fn parse_obus(c: &mut DecoderContext, data: &[u8]) -> Result<usize> {
                 // parsing and surfaces to the caller, matching dav2d
                 // (`if ((res = dav2d_submit_frame(c)) < 0) return res;`,
                 // obu.c:2774).
-                if c.run_decode && crate::decode::submit_frame(c, c.n_tc.max(1) as i32).is_err() {
+                if c.run_decode
+                    && crate::decode::submit_frame(c, c.n_tc.max(1) as i32, user_qm.cloned())
+                        .is_err()
+                {
                     if env_flag!("RAV2D_TRACE_ERR") {
                         eprintln!("TRACE_ERR: submit_frame failed");
                     }
@@ -3891,7 +3912,7 @@ mod tests {
         // 0b0_00010_00 = 0x08
         let data = [0x01, 0x08];
         let mut c = make_decoder_ctx();
-        let consumed = parse_obus(&mut c, &data).unwrap();
+        let consumed = parse_obus(&mut c, &data, None).unwrap();
         assert_eq!(consumed, 2);
     }
 
@@ -3901,7 +3922,7 @@ mod tests {
         // 0b0_11001_00 = 0x64, then 2 padding bytes
         let data = [0x03, 0x64, 0x00, 0x00];
         let mut c = make_decoder_ctx();
-        let consumed = parse_obus(&mut c, &data).unwrap();
+        let consumed = parse_obus(&mut c, &data, None).unwrap();
         assert_eq!(consumed, 4);
     }
 
@@ -3911,7 +3932,7 @@ mod tests {
         // 0b0_00000_00 = 0x00
         let data = [0x01, 0x00];
         let mut c = make_decoder_ctx();
-        let consumed = parse_obus(&mut c, &data).unwrap();
+        let consumed = parse_obus(&mut c, &data, None).unwrap();
         assert_eq!(consumed, 2);
     }
 
@@ -3920,7 +3941,7 @@ mod tests {
         // ULEB128 says body is 100 bytes but we only have 2
         let data = [0x64, 0xFF];
         let mut c = make_decoder_ctx();
-        assert!(parse_obus(&mut c, &data).is_err());
+        assert!(parse_obus(&mut c, &data, None).is_err());
     }
 
     #[test]
@@ -3937,7 +3958,7 @@ mod tests {
         let mut offset = 0;
         let mut parsed_seq = false;
         while offset < data.len() {
-            match parse_obus(&mut c, &data[offset..]) {
+            match parse_obus(&mut c, &data[offset..], None) {
                 Ok(consumed) => {
                     assert!(consumed > 0);
                     if c.seq_hdr.is_some() {
@@ -3975,7 +3996,7 @@ mod tests {
 
         let mut offset = 0;
         while offset < data.len() {
-            match parse_obus(&mut c, &data[offset..]) {
+            match parse_obus(&mut c, &data[offset..], None) {
                 Ok(consumed) => {
                     assert!(consumed > 0);
                     offset += consumed;
@@ -4002,7 +4023,7 @@ mod tests {
         let mut offset = 0;
         while offset < data.len() {
             let prev_fh = c.frame_hdr.clone();
-            match parse_obus(&mut c, &data[offset..]) {
+            match parse_obus(&mut c, &data[offset..], None) {
                 Ok(consumed) => {
                     assert!(consumed > 0);
                     offset += consumed;
@@ -4074,6 +4095,6 @@ mod tests {
         // 0b0_00100_00 = 0x10
         let data = [0x04, 0x10, 0x00, 0x00, 0x00];
         let mut c = make_decoder_ctx();
-        assert!(parse_obus(&mut c, &data).is_err());
+        assert!(parse_obus(&mut c, &data, None).is_err());
     }
 }
