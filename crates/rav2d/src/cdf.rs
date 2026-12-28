@@ -324,6 +324,8 @@ pub struct CdfDefaultContext {
     pub mv: CdfMvContext,
 }
 
+// The last four mode entries are Default_Bru_Mode_Cdf (§9.3), stored as
+// inverse CDF values (32768 - 4124, 32768 - 16615), terminator and padding.
 pub static DEFAULT_CDF: CdfDefaultContext = CdfDefaultContext {
     m: CdfModeContext {
         data: [
@@ -558,9 +560,8 @@ pub static DEFAULT_CDF: CdfDefaultContext = CdfDefaultContext {
             6656, 24342, 0, 24490, 256, 27912, 256, 29304, 0, 27473, 0, 15874, 7936, 11064, 14336,
             16778, 7936, 20224, 14592, 7130, 15872, 2793, 20, 6400, 0, 30692, 65, 19200, 0, 32749,
             31000, 3840, 0, 15454, 5353, 7936, 0, 1482, 774, 0, 0, 23187, 160, 7936, 0, 32233,
-            31732, 0, 0, 7949, 5046, 7936, 0, 16384, 0, 16384, 0, 16384, 0, 0, 0,
-            // §9.3 Default_Bru_Mode_Cdf in inverse-CDF representation.
-            32768 - 4124, 32768 - 16615, 0, 0,
+            31732, 0, 0, 7949, 5046, 7936, 0, 16384, 0, 16384, 0, 16384, 0, 0, 0, 28644, 16153, 0,
+            0,
         ],
     },
     mv: CdfMvContext {
