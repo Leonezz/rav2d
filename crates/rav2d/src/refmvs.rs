@@ -3386,7 +3386,7 @@ pub fn init_frame(
                         // padding outside the current reference list.
                         rf.mfmv_ref2idx[n][m] = ref_poc[..n_refs]
                             .iter()
-                            .position(|&hint| rrpoc != rpoc && i32::from(hint) == rrpoc)
+                            .position(|&hint| rrpoc != rpoc && hint == rrpoc)
                             .map_or(-1, |i| i as i8);
                         let d1 = rf.mfmv_ref2cur[n] as i32;
                         let d2 = rf.mfmv_ref2ref[n][m] as i32;
