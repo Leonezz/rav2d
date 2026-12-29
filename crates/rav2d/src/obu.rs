@@ -3240,6 +3240,7 @@ impl DecoderContext {
     }
 
     fn delimiter(&mut self) -> Result<()> {
+        self.entry.check_unit_end()?;
         if let Some(mut staged) = self.entry.take_prefix()? {
             staged.fgm.delimiter()?;
         }
@@ -3274,7 +3275,8 @@ impl DecoderContext {
     ) -> Result<bool> {
         let picture = kind.is_some_and(ObuType::picture);
         match &mut self.entry {
-            Entry::Initial | Entry::Sequential => return Ok(false),
+            Entry::Initial | Entry::Closed | Entry::Sequential => return Ok(false),
+            Entry::Keys(_) => return Err(Rav2dError::InvalidData),
             Entry::Leading(x) => {
                 if picture && (ids.2 != *x || !kind.is_some_and(ObuType::leading)) {
                     return Err(Rav2dError::InvalidData);
@@ -3439,6 +3441,7 @@ pub fn parse_obus(
             }
             let header_start = gb.pos();
             if first_tile {
+                let available = c.order_context.map_or(u16::MAX, |ctx| ctx.valid_slots);
                 let access = if let Some(view) = c.order_context.take() {
                     Some(HeaderAccess::Projected(view))
                 } else if !obu_type.leading() && obu_type != ObuType::ClosedLoopKf {
@@ -3458,15 +3461,7 @@ pub fn parse_obus(
                     (tlayer_id as u8, mlayer_id as u8, xlayer_id as u8),
                     access,
                 )?;
-                // §7.4.4: a standalone OLK cannot supply long-term
-                // references from an earlier coded video sequence.
-                if obu_type == ObuType::OpenLoopKf
-                    && hdr.long_term_ids != 0
-                    && (matches!(c.entry, Entry::Initial)
-                        || (!c.first_in_tu && matches!(c.entry, Entry::Open { .. })))
-                {
-                    return Err(Rav2dError::InvalidData);
-                }
+                c.entry.check(&hdr, c.first_in_tu, available)?;
                 c.frame_hdr = Some(Arc::new(hdr));
                 c.tile.clear();
                 c.n_tile_data = 0;

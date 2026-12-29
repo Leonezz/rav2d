@@ -387,12 +387,57 @@ pub(crate) struct Headers {
     pub multi_frame_hdr_seq_ids: [Option<u8>; crate::obu::MAX_MFH_NUM],
 }
 
+/// §7.3.9.1. At initial access a hidden LT key is ambiguous until the
+/// next picture: it may be an ordinary non-output picture, or it may
+/// supply a later access point. Only committed, disjoint slots count.
+#[derive(Clone, Copy)]
+pub(crate) struct KeyPrefix {
+    x: u8,
+    ids: u128,
+    slots: u16,
+    open: bool,
+    awaiting_target: bool,
+}
+
+impl KeyPrefix {
+    fn completed_by(&self, hdr: &FrameHeader) -> bool {
+        matches!(hdr.obu_type, Some(ObuType::OpenLoopKf | ObuType::Ras))
+            && hdr.long_term_ids == self.ids
+    }
+
+    fn extend(previous: Option<Self>, hdr: &FrameHeader) -> Option<Self> {
+        let open = hdr.obu_type == Some(ObuType::OpenLoopKf);
+        if !(open || hdr.obu_type == Some(ObuType::ClosedLoopKf))
+            || hdr.show_immediate != 0
+            || hdr.show_implicit != 0
+            || hdr.ltr_id < 0
+            || hdr.refresh_frame_flags == 0
+            || previous.is_some_and(|p| (p.open && !open) || p.slots & hdr.refresh_frame_flags != 0)
+        {
+            return None;
+        }
+        // §7.23: only the first refreshed slot of a key is valid.
+        let slot = 1 << hdr.refresh_frame_flags.trailing_zeros();
+        Some(Self {
+            x: hdr.xlayer_id,
+            ids: previous.map_or(0, |p| p.ids) | (1 << hdr.ltr_id),
+            slots: previous.map_or(0, |p| p.slots) | slot,
+            open,
+            awaiting_target: previous.is_some_and(|p| !p.completed_by(hdr)),
+        })
+    }
+}
+
 /// AV2 §§7.3.6, 7.4.4. Only an OLK at decoder entry skips leading
 /// units. A sequential OLK retains the preceding reference history.
 #[derive(Default)]
 pub(crate) enum Entry {
     #[default]
     Initial,
+    Keys(KeyPrefix),
+    // An ordinary CLK already produced output in the entry TU. It
+    // cannot subsequently be reclassified as a §7.3.9.1 import.
+    Closed,
     Sequential,
     Open {
         x: u8,
@@ -404,19 +449,89 @@ pub(crate) enum Entry {
 }
 
 impl Entry {
-    pub fn commit(&mut self, hdr: &FrameHeader, first: bool) {
+    // Validate before reconstruction. A later tile failure must leave
+    // the candidate and the associated reference pictures untouched.
+    pub fn check(
+        &self,
+        hdr: &FrameHeader,
+        first: bool,
+        available: u16,
+    ) -> crate::error::Result<()> {
+        use crate::Rav2dError::InvalidData;
+        let open = hdr.obu_type == Some(ObuType::OpenLoopKf);
         match self {
-            Self::Initial if hdr.obu_type == Some(ObuType::OpenLoopKf) => {
-                *self = Self::Open {
-                    x: hdr.xlayer_id,
-                    prefix: Ok(None),
-                };
+            Self::Keys(keys) => {
+                if first
+                    || hdr.xlayer_id != keys.x
+                    || hdr.obu_type.is_some_and(ObuType::leading)
+                    || (open && hdr.long_term_ids & !keys.ids != 0)
+                    || (hdr.long_term_ids != 0 && keys.slots & !available != 0)
+                {
+                    return Err(InvalidData);
+                }
+                // A second key in the same layer, or a mixture of
+                // closed and open keys, requires the import exception.
+                if (keys.awaiting_target || open || hdr.obu_type == Some(ObuType::ClosedLoopKf))
+                    && !keys.completed_by(hdr)
+                    && KeyPrefix::extend(Some(*keys), hdr).is_none()
+                {
+                    return Err(InvalidData);
+                }
             }
-            Self::Initial | Self::Open { .. } | Self::Leading(_) if first => {
-                *self = Self::Sequential;
+            Self::Initial if open && hdr.long_term_ids != 0 => return Err(InvalidData),
+            Self::Closed if !first && open => return Err(InvalidData),
+            Self::Open { .. }
+                if !first
+                    && (hdr.obu_type == Some(ObuType::ClosedLoopKf)
+                        || (open && hdr.long_term_ids != 0)) =>
+            {
+                return Err(InvalidData);
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    pub fn completes_imports(&self, hdr: &FrameHeader) -> bool {
+        matches!(self, Self::Keys(keys) if keys.completed_by(hdr))
+    }
+
+    pub fn commit(&mut self, hdr: &FrameHeader, first: bool) {
+        let keys = match self {
+            Self::Initial => None,
+            Self::Keys(keys) => Some(*keys),
+            _ => {
+                if first {
+                    *self = Self::Sequential;
+                }
+                return;
+            }
+        };
+        *self = if let Some(prefix) = KeyPrefix::extend(keys, hdr) {
+            Self::Keys(prefix)
+        } else if hdr.obu_type == Some(ObuType::OpenLoopKf)
+            || keys.is_some_and(|k| k.open && !k.completed_by(hdr))
+        {
+            Self::Open {
+                x: hdr.xlayer_id,
+                prefix: Ok(None),
+            }
+        } else if hdr.obu_type == Some(ObuType::ClosedLoopKf)
+            || keys.is_some_and(|k| !k.completed_by(hdr))
+        {
+            Self::Closed
+        } else {
+            Self::Sequential
+        };
+    }
+
+    // A prefix is local to one coded extended layer unit. It cannot
+    // borrow its target from the next TU or finish without an output.
+    pub fn check_unit_end(&self) -> crate::error::Result<()> {
+        if matches!(self, Self::Keys(_)) {
+            return Err(crate::Rav2dError::InvalidData);
+        }
+        Ok(())
     }
 
     pub fn take_prefix(&mut self) -> crate::error::Result<Option<Box<Headers>>> {

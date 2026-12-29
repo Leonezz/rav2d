@@ -37,6 +37,8 @@ pub(crate) fn reconstruct(
         refresh,
         (tlayer_id, mlayer_id, xlayer_id),
     )?;
+    ctx.entry
+        .check(&hdr, first_in_tu || ctx.first_in_tu, u16::MAX)?;
     let slot = &source_slot.p;
     let pic = slot.pic.as_ref().ok_or(Rav2dError::InvalidData)?;
     if slot

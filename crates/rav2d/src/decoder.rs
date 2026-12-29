@@ -466,6 +466,7 @@ impl Decoder {
             // A malformed prefix can only be ignored if a leading
             // frame has actually identified a unit to discard.
             self.ctx.entry.take_prefix()?;
+            self.ctx.entry.check_unit_end()?;
             if self.ctx.n_tiles != 0 {
                 self.ctx.discard_tile_groups();
                 return Err(Rav2dError::InvalidData);
@@ -1143,10 +1144,180 @@ mod tests {
             }
         }
 
-        #[test]
-        fn imports_are_required_even_without_prediction() {
+        fn hidden_key() -> Vec<u8> {
             let mut hidden = KEY.to_vec();
             hidden[2..6].copy_from_slice(&[0xe4, 0, 0x08, 0xc0]);
+            hidden
+        }
+
+        // Same tile as the 113 key, with implicit order 2 and an import
+        // of LT 0. A genuine leading frame (order 1) can still decode
+        // from that import, so treating this as a warm start leaks output.
+        const OPEN: &[u8] = &[
+            0x15, 0x14, 0xe0, 0x88, 0x10, 0x10, 0x46, 0, 0, 0, 0x13, 0xab, 0x52, 0xc7, 0x28, 0xab,
+            0x10, 0x52, 0xfd, 0xb1, 0x45, 0x80,
+        ];
+
+        fn projected_x(packet: &[u8], x: u8) -> Vec<u8> {
+            let mut extended = vec![packet[0] + 1, packet[1] | 0x80, x];
+            extended.extend_from_slice(&packet[2..]);
+            extended
+        }
+
+        fn following(leading: bool) -> Vec<u8> {
+            let mut packet = P.to_vec();
+            packet[3] = if leading { 0x18 } else { 0x1c };
+            packet[5] = if leading { 0x0a } else { 0x1a };
+            packet[6] = 0x09;
+            packet
+        }
+
+        #[test]
+        fn imported_key_selects_cold_open_only_at_decoder_entry() {
+            let hidden = hidden_key();
+            let leading = following(true);
+            let regular = following(false);
+            let mut d = decoder();
+            picture(
+                &mut d,
+                &[HEAD, &hidden, OPEN, &leading, &regular].concat(),
+                113,
+            );
+            assert_eq!(
+                d.get_picture().unwrap().plane_rows_u8(0).next().unwrap()[0],
+                78
+            );
+            assert_eq!(d.get_picture().err(), Some(Rav2dError::Again));
+
+            // The same OLK following a previous *unit* must decode the leading picture.
+            d.flush();
+            picture(&mut d, &[HEAD, KEY].concat(), 71);
+            assert_eq!(submit(&mut d, OPEN).err(), Some(Rav2dError::InvalidData));
+            assert_eq!(
+                submit(&mut d, &[HEAD, OPEN].concat()).err(),
+                Some(Rav2dError::Again)
+            );
+            picture(&mut d, &leading, 78);
+            assert_eq!(
+                d.get_picture().unwrap().plane_rows_u8(0).next().unwrap()[0],
+                113
+            );
+            picture(&mut d, &regular, 78);
+        }
+
+        #[test]
+        fn imported_open_checks_scope_and_commits_after_reconstruction() {
+            let mut d = Decoder::open(&Settings {
+                n_threads: 1,
+                output_invisible_frames: true,
+                strict_std_compliance: true,
+                ..Default::default()
+            })
+            .unwrap();
+            for x in [0, 7] {
+                d.flush();
+                assert_eq!(submit(&mut d, &HEAD[..2]).err(), Some(Rav2dError::Again));
+                assert_eq!(
+                    submit(&mut d, &projected_x(&HEAD[2..], x)).err(),
+                    Some(Rav2dError::Again)
+                );
+                picture(&mut d, &projected_x(&hidden_key(), x), 71);
+
+                let mut wrong = OPEN.to_vec();
+                wrong[3] |= 0x10; // ref_long_term_id = 1
+                for rejected in [projected_x(OPEN, x + 1), projected_x(&wrong, x)] {
+                    assert_eq!(
+                        submit(&mut d, &rejected).err(),
+                        Some(Rav2dError::InvalidData)
+                    );
+                }
+                let view = crate::OrderHintContext {
+                    valid_slots: 0,
+                    temporal_layers: 1,
+                    embedded_layers: 1,
+                    restricted_references: 0,
+                };
+                d.send_projected_frame(Data::wrap(projected_x(OPEN, x)), view)
+                    .unwrap();
+                assert_eq!(d.get_picture().err(), Some(Rav2dError::InvalidData));
+                picture(&mut d, &projected_x(OPEN, x), 113);
+                let td = &HEAD[..2];
+                assert_eq!(submit(&mut d, td).err(), Some(Rav2dError::Again));
+                assert_eq!(
+                    submit(&mut d, &projected_x(&following(true)[2..], x)).err(),
+                    Some(Rav2dError::Again)
+                );
+                picture(
+                    &mut d,
+                    &[td, &projected_x(&following(false)[2..], x)].concat(),
+                    78,
+                );
+            }
+        }
+
+        #[test]
+        fn olk_itself_can_be_an_import_or_a_hidden_producer_before_sef() {
+            let mut d = decoder();
+            let key = &[0x14, 0x14, 0xe4, 0, 0x80, 0x42, 0x30, 0, 0];
+            let leading = following(true);
+            let regular = following(false);
+            let input = [HEAD, key, &OPEN[10..], OPEN, &leading, &regular].concat();
+            picture(&mut d, &input, 113);
+            assert_eq!(
+                d.get_picture().unwrap().plane_rows_u8(0).next().unwrap()[0],
+                120
+            );
+            assert_eq!(d.get_picture().err(), Some(Rav2dError::Again));
+
+            // This OLK imports 0 and stores LT 1. Its output is the SEF
+            // right after it in the same layer, not another access point.
+            d.flush();
+            let mut open = OPEN.to_vec();
+            open[2..4].copy_from_slice(&[0xe8, 0x80]);
+            let next = [HEAD, &hidden_key(), &open, &[3, 0x30, 0xc8, 0x14]].concat();
+            picture(&mut d, &next, 113);
+            picture(&mut d, &regular, 78);
+        }
+
+        #[test]
+        fn a_hidden_closed_key_and_its_sef_are_an_ordinary_layer() {
+            // M0 is a hidden CLK and SEF. The next key is an ordinary
+            // M7 picture at the same order, not an imported reference.
+            let mut d = decoder();
+            let key = &[0x15, 0x10, 0xc2, 0x04, 0, 8, 8, 0xc0, 0, 0];
+            let sef = &[4, 0x30, 0x84, 0x18, 0x04];
+            let upper = &[0x16, 0x90, 0xe0, 0xc2, 0x0a, 0, 0x80, 0x11, 0x80, 0, 0];
+            picture(&mut d, &[MULTI, key, &KEY[8..], sef].concat(), 71);
+            picture(&mut d, &[upper.as_slice(), &OPEN[10..]].concat(), 113);
+            assert!(matches!(d.ctx.entry, crate::internal::Entry::Closed));
+        }
+
+        #[test]
+        fn unresolved_key_prefix_cannot_cross_a_boundary_or_drive_a_bridge() {
+            let mut d = decoder();
+            let keys = &[0x15, 0x10, 0xc2, 0x04, 0, 8, 8, 0xc0, 0, 0];
+            let open = &[0x15, 0x14, 0xc2, 8, 0, 4, 2, 0x30, 0, 0];
+            let input = [MULTI, keys, &KEY[8..], open, &OPEN[10..]].concat();
+            assert_eq!(submit(&mut d, &input).err(), Some(Rav2dError::Again));
+            let source = d.ctx.refs[4].p.frame_hdr.clone().unwrap();
+            assert_eq!(
+                d.reconstruct_bridge(4, &source, (32, 32), 1, (0, 0, 0), false)
+                    .err(),
+                Some(Rav2dError::InvalidData)
+            );
+            assert_eq!(
+                submit(&mut d, &HEAD[..2]).err(),
+                Some(Rav2dError::InvalidData)
+            );
+            d.send_data(None).unwrap();
+            assert_eq!(d.get_picture().err(), Some(Rav2dError::InvalidData));
+            d.flush();
+            picture(&mut d, &[HEAD, KEY].concat(), 71);
+        }
+
+        #[test]
+        fn imports_are_required_even_without_prediction() {
+            let hidden = hidden_key();
             for restricted in [false, true] {
                 let frame = ras(IMPORT, restricted);
                 let mut d = decoder();
@@ -1270,6 +1441,8 @@ mod tests {
                 &[MULTI, clk, &KEY[8..], olk, &ras(header, false)].concat(),
                 113,
             );
+            assert!(d.ctx.open_key.is_none());
+            assert!(matches!(d.ctx.entry, crate::internal::Entry::Sequential));
             picture(&mut d, &[1, 8, 4, 0x30, 0x84, 0x18, 0x14], 71);
         }
 

@@ -85,6 +85,11 @@ pub(super) fn before_refresh(c: &mut DecoderContext, index: usize) {
 /// Apply temporal-unit and switch boundaries to the old slot contents
 /// only after successful reconstruction. A failed frame cannot release them.
 pub(super) fn begin(c: &mut DecoderContext, hdr: &FrameHeader, first: bool) {
+    if c.entry.completes_imports(hdr) {
+        // An imported OLK supplied pixels and never opened a leading
+        // interval. Only the actual access point may open one.
+        c.open_key = None;
+    }
     c.entry.commit(hdr, first);
     c.first_in_tu = false;
     let leading = hdr.obu_type.is_some_and(ObuType::leading);
