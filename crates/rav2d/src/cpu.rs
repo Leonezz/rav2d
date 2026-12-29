@@ -95,7 +95,9 @@ mod tests {
     #[test]
     fn test_init_cpu() {
         init_cpu();
-        let flags = get_cpu_flags();
+        // Detection is independent of the user mask, which test_mask
+        // may temporarily clear on a different test thread.
+        let flags = CPU_FLAGS.load(Ordering::Relaxed);
         #[cfg(target_arch = "x86_64")]
         assert!(flags & x86::CPU_FLAG_SSE2 != 0);
         #[cfg(target_arch = "aarch64")]
@@ -106,7 +108,8 @@ mod tests {
     #[test]
     fn test_mask() {
         init_cpu();
-        let all = get_cpu_flags();
+        let all = CPU_FLAGS.load(Ordering::Relaxed);
+        assert_eq!(get_cpu_flags(), all);
         set_cpu_flags_mask(0);
         assert_eq!(get_cpu_flags(), 0);
         set_cpu_flags_mask(u32::MAX);
