@@ -946,9 +946,12 @@ fn display_order(
     if offset >= 0 {
         order += (offset / period + 1) * period;
     }
-    // §7.4.5: sequential decoding and random access must agree on
-    // the order of an unrestricted RAS relative to imported pictures.
-    if order >= 1 << (DISPLAY_ORDER_HINT_BITS - 1) || (kind == ObuType::Ras && order >= period) {
+    // §§7.4.4–5: sequential decoding and random access must agree on
+    // the order relative to long-term pictures. For an OLK the sequence
+    // enables this constraint even if its current import list is empty.
+    let no_wrap = kind == ObuType::Ras
+        || (kind == ObuType::OpenLoopKf && seq.number_of_bits_for_lt_frame_id != 0);
+    if order >= 1 << (DISPLAY_ORDER_HINT_BITS - 1) || (no_wrap && order >= period) {
         return Err(Rav2dError::InvalidData);
     }
     Ok(order)
@@ -3700,6 +3703,44 @@ mod tests {
             check_bru_order(seq, refs, order, None)?;
         }
         Ok(order)
+    }
+
+    #[test]
+    fn open_key_order_must_not_wrap_when_long_term_ids_are_enabled() {
+        let mut seq = SequenceHeader {
+            ref_frames: 2,
+            order_hint_n_bits: 7,
+            number_of_bits_for_lt_frame_id: 3,
+            ..Default::default()
+        };
+        let mut refs = default_refs();
+        let hdr = FrameHeader {
+            show_immediate: 1,
+            ..Default::default()
+        };
+        let mut anchor = hdr.clone();
+        anchor.display_order_hint = 127;
+        refs[0].p.frame_hdr = Some(Arc::new(anchor));
+        assert!(matches!(
+            display_order(&seq, &refs, ObuType::OpenLoopKf, &hdr, 0, None),
+            Err(Rav2dError::InvalidData)
+        ));
+        assert_eq!(
+            display_order(&seq, &refs, ObuType::TileGrp, &hdr, 0, None).unwrap(),
+            128
+        );
+        seq.number_of_bits_for_lt_frame_id = 0;
+        assert_eq!(
+            display_order(&seq, &refs, ObuType::OpenLoopKf, &hdr, 0, None).unwrap(),
+            128
+        );
+        assert!(display_order(&seq, &refs, ObuType::Ras, &hdr, 0, None).is_err());
+        seq.number_of_bits_for_lt_frame_id = 3;
+        Arc::make_mut(refs[0].p.frame_hdr.as_mut().unwrap()).display_order_hint = 63;
+        assert_eq!(
+            display_order(&seq, &refs, ObuType::OpenLoopKf, &hdr, 0, None).unwrap(),
+            0
+        );
     }
 
     #[test]
