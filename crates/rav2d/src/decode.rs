@@ -4811,7 +4811,9 @@ fn reconstruct_and_store(
     for i in 0..crate::headers::NUM_REF_FRAMES {
         if refresh & (1 << i) != 0 {
             output::before_refresh(c, i);
-            c.refs[i].restricted = false;
+            // §7.23 writes the current OrderHint to each refreshed slot.
+            // Only a bridge can inherit the restricted order sentinel.
+            c.refs[i].restricted = frame_hdr.display_order_hint == crate::env::RESTRICTED_OH;
             c.refs[i].p.pic = Some(shared.clone());
             c.refs[i].p.frame_hdr = Some(frame_hdr.clone());
             // Replacing a later slot can already have shown the copy in

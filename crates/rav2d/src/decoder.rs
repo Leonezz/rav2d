@@ -946,6 +946,101 @@ mod tests {
         }
     }
 
+    // AVM 1.0.0 64x64 key and switch. Signal an explicit map for the
+    // successor and refresh only slot 1, leaving the key in slot 0.
+    fn switched_key(restricted: bool) -> Decoder {
+        let data = include_bytes!("../tests/data/mt-bridge-switch.obu");
+        let mut packet = data[..116].to_vec();
+        packet[17] |= 0x10;
+        packet.extend([12, 0x28, if restricted { 0xf8 } else { 0xe8 }, 0x10, 0x22]);
+        packet.extend_from_slice(&data[132..]);
+        packet.extend([1, 8]);
+        let mut d = Decoder::open(&Settings {
+            n_threads: 1,
+            output_invisible_frames: true,
+            ..Default::default()
+        })
+        .unwrap();
+        d.send_data(Some(Data::wrap(packet))).unwrap();
+        d.get_picture().unwrap();
+        d.get_picture().unwrap();
+        assert_eq!(d.get_picture().err(), Some(Rav2dError::Again));
+        assert_eq!(d.ctx.refs[0].restricted, restricted);
+        assert!(!d.ctx.refs[1].restricted);
+        d
+    }
+
+    #[test]
+    fn a_bridge_inherits_restriction_until_the_slot_is_replaced() {
+        for restricted in [true, false] {
+            let mut d = switched_key(restricted);
+            let mut source = d.ctx.refs[0].p.frame_hdr.clone().unwrap();
+            for (slot, size, mask) in [(0, 48, 0b1100), (2, 32, 1)] {
+                let next = d
+                    .reconstruct_bridge(slot, &source, (size, size), mask, (0, 0, 0), slot == 0)
+                    .unwrap();
+                let hdr = next.frame_hdr.as_ref().unwrap();
+                assert_eq!(hdr.frame_offset, source.frame_offset);
+                assert_eq!(hdr.restricted_references, u8::from(restricted));
+                assert_eq!(
+                    hdr.display_order_hint,
+                    if restricted {
+                        crate::env::RESTRICTED_OH
+                    } else {
+                        0
+                    }
+                );
+                source = hdr.clone();
+            }
+            // Explicit inter prediction still uses the scaled samples in
+            // slot 0 and writes a new, unrestricted picture to that slot.
+            d.send_data(Some(Data::wrap(vec![
+                12, 0x1c, 0xfc, 0x15, 0xe2, 0x43, 0xff, 0xc4, 0x20, 3, 0xc0, 4, 0x81,
+            ])))
+            .unwrap();
+            let result = d.get_picture().unwrap();
+            assert_eq!(
+                result.frame_hdr.as_ref().unwrap().restricted_references,
+                u8::from(restricted)
+            );
+            assert!(!d.ctx.refs[0].restricted);
+            assert_eq!(d.ctx.refs[2].restricted, restricted);
+            assert_eq!(d.ctx.refs[3].restricted, restricted);
+        }
+    }
+
+    #[test]
+    fn a_restricted_bridge_cannot_supply_context_dimensions_or_redisplay() {
+        // AVM rejects each only when restricted_prediction_switch is set.
+        for suffix in [
+            &[
+                12, 0x1c, 0xfc, 0x14, 0x22, 0x43, 0xff, 0xc4, 0x20, 3, 0xc0, 4, 0x81,
+            ][..], // primary 0
+            &[
+                11, 0x1c, 0xfc, 0x15, 0xe2, 0x44, 0x42, 0, 0x3c, 0, 0x40, 0x81,
+            ], // found_ref
+            &[3, 0x30, 0xc0, 0x14], // explicit SEF
+        ] {
+            for restricted in [true, false] {
+                let mut d = switched_key(restricted);
+                let mut packet = vec![4, 0x4c, 0x87, 0xff, 0xc0]; // bridge 0 -> 0
+                packet.extend_from_slice(suffix);
+                d.send_data(Some(Data::wrap(packet))).unwrap();
+                let bridge = d.get_picture().unwrap();
+                assert_eq!(
+                    d.get_picture().err(),
+                    restricted.then_some(Rav2dError::InvalidData)
+                );
+                if restricted {
+                    assert!(Arc::ptr_eq(
+                        d.ctx.refs[0].p.frame_hdr.as_ref().unwrap(),
+                        bridge.frame_hdr.as_ref().unwrap()
+                    ));
+                }
+            }
+        }
+    }
+
     #[test]
     fn malformed_bridge_never_replaces_the_previous_producer() {
         let data = include_bytes!("../tests/data/mt-bridge-chain.obu");

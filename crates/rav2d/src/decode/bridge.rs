@@ -24,15 +24,20 @@ pub(crate) fn reconstruct(
     first_in_tu: bool,
 ) -> Result<Arc<Picture>, Rav2dError> {
     let seq = ctx.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
+    let source_slot = ctx
+        .refs
+        .get(usize::from(source))
+        .ok_or(Rav2dError::InvalidParam)?;
     let hdr = header(
         seq,
         source,
         producer,
+        source_slot.restricted,
         (width, height),
         refresh,
         (tlayer_id, mlayer_id, xlayer_id),
     )?;
-    let slot = &ctx.refs[usize::from(source)].p;
+    let slot = &source_slot.p;
     let pic = slot.pic.as_ref().ok_or(Rav2dError::InvalidData)?;
     if slot
         .frame_hdr
@@ -70,6 +75,7 @@ pub(crate) fn header(
     seq: &SequenceHeader,
     source: u8,
     producer: &FrameHeader,
+    restricted: bool,
     (width, height): (u32, u32),
     refresh: u16,
     (tlayer_id, mlayer_id, xlayer_id): (u8, u8, u8),
@@ -101,7 +107,14 @@ pub(crate) fn header(
         obu_type: Some(ObuType::Bridge),
         frame_type: FrameType::Inter,
         frame_offset: producer.frame_offset,
-        display_order_hint: producer.display_order_hint,
+        // §5.18.2. A switch restricts the slot after its original header
+        // was committed. The bridge inherits both order variables separately.
+        display_order_hint: if restricted {
+            crate::env::RESTRICTED_OH
+        } else {
+            producer.display_order_hint
+        },
+        restricted_references: u8::from(restricted),
         xlayer_id,
         tlayer_id,
         mlayer_id,

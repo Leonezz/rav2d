@@ -1173,6 +1173,7 @@ fn parse_frame_hdr(
             seqhdr,
             index as u8,
             producer,
+            refs[index].restricted,
             (width, height),
             refresh,
             layers,
@@ -1376,6 +1377,14 @@ fn parse_frame_hdr(
             let pocdiff = get_poc_diff(poc, hint);
             hdr.has_future_refs |= (pocdiff < 0) as u8;
             hdr.has_past_refs |= (pocdiff > 0) as u8;
+        }
+        // §6.17.2. Restricted sources can provide samples but not
+        // the primary reference's entropy and tool state.
+        if hdr.primary_ref_frame != PRIMARY_REF_NONE
+            && (hdr.primary_ref_frame >= hdr.n_ref_frames
+                || hdr.restricted_references & (1 << hdr.primary_ref_frame) != 0)
+        {
+            return Err(Rav2dError::InvalidData);
         }
         hdr.has_bothside_refs = (hdr.has_future_refs != 0 && hdr.has_past_refs != 0) as u8;
 
@@ -2688,11 +2697,13 @@ pub fn read_frame_size(
     if hdr.frame_size_override != 0 && hdr.frame_type == FrameType::Inter {
         for i in 0..hdr.n_ref_frames as usize {
             if gb.get_bit() != 0 {
-                let refhdr = ref_slot(refs, hdr.refidx[i] as i32)?
-                    .p
-                    .frame_hdr
-                    .as_ref()
-                    .ok_or(Rav2dError::InvalidData)?;
+                // §6.17.4.3. The native slot mask is resolved before
+                // frame_size_with_refs; the projected mask uses list positions.
+                let slot = ref_slot(refs, hdr.refidx[i] as i32)?;
+                if slot.restricted || hdr.restricted_references & (1 << i) != 0 {
+                    return Err(Rav2dError::InvalidData);
+                }
+                let refhdr = slot.p.frame_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
                 hdr.width = refhdr.width;
                 hdr.height = refhdr.height;
                 return Ok(());
