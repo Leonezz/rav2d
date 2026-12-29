@@ -3485,11 +3485,34 @@ fn film_grain_slots_are_bound_when_a_frame_or_sef_selects_them() {
             push(&mut dec, &[prefix, &mono, model]),
             Err(Rav2dError::Again)
         ));
-        assert!(push(&mut dec, &[key]).unwrap().fgm.is_some());
+        let first = push(&mut dec, &[key]).unwrap();
+        assert!(first.fgm.is_some());
+        // A failed synthetic bridge must consume its pending prefix just
+        // like a failed coded frame. The previous model remains intact.
+        assert!(matches!(
+            push(&mut dec, &[&td, &fifth]),
+            Err(Rav2dError::Again)
+        ));
+        assert!(matches!(
+            dec.reconstruct_bridge(
+                0,
+                first.frame_hdr.as_ref().unwrap(),
+                (0, 0),
+                1,
+                (0, 0, 0),
+                true
+            ),
+            Err(Rav2dError::InvalidParam)
+        ));
+        assert!(matches!(
+            push(&mut dec, &[&sef5]),
+            Err(Rav2dError::InvalidData)
+        ));
         // Duplicate slot, broken curve and missing slot 6 each invalidate
         // the entire prefix. Slot 5 stays monochrome after every failure.
         let invalid: &[&[&[u8]]] = &[
             &[&td, &fifth, &fifth, &sef5],
+            &[&td, &fifth, &td, &sef5],
             &[&td, &repeated_point, &sef5],
             &[&td, &fifth, &sef6],
         ];
@@ -3519,12 +3542,169 @@ fn film_grain_slots_are_bound_when_a_frame_or_sef_selects_them() {
         ));
         dec.send_data(None).unwrap();
         assert!(matches!(dec.get_picture(), Err(Rav2dError::Eof)));
+        // A repeated sequence alone does not replace the active model.
+        assert!(push(&mut dec, &[prefix, &sef0]).unwrap().fgm.is_some());
+        // The same SH on a new CLK does require independent availability.
+        assert!(matches!(
+            push(&mut dec, &[prefix, key]),
+            Err(Rav2dError::InvalidData)
+        ));
+        assert!(push(&mut dec, &[prefix, model, key]).unwrap().fgm.is_some());
+        dec.flush();
+        // Configuration sent before the first delimiter is external.
+        // Identical in-band repetitions leave it available at the next CLK.
+        assert!(matches!(
+            push(&mut dec, &[&prefix[2..], model]),
+            Err(Rav2dError::Again)
+        ));
+        for parts in [&[&td[..], key][..], &[&td, model, key], &[&td, key]] {
+            assert!(push(&mut dec, parts).unwrap().fgm.is_some());
+        }
+        // A real change supersedes the external binding. Replacing the
+        // new model with the old values does not restore external status.
+        let mut changed = model.to_vec();
+        changed[113] ^= 1;
+        assert!(push(&mut dec, &[&td, &changed, key]).unwrap().fgm.is_some());
+        assert!(push(&mut dec, &[&td, model, key]).unwrap().fgm.is_some());
+        assert!(matches!(
+            push(&mut dec, &[&td, key]),
+            Err(Rav2dError::InvalidData)
+        ));
         dec.flush();
         assert!(matches!(
             push(&mut dec, &[prefix, key]),
             Err(Rav2dError::InvalidData)
         ));
     }
+}
+
+// Compare complete output, including implicit displays released at drain.
+// Expected visible-plane MD5s are from AVM 1.0.0 avmdec --rawvideo.
+fn output_md5(parts: &[&[u8]], strict: bool) -> Result<String, rav2d::Rav2dError> {
+    use rav2d::{Data, Decoder, Rav2dError, Settings};
+
+    let mut decoder = Decoder::open(&Settings {
+        strict_std_compliance: strict,
+        n_threads: 1,
+        apply_grain: true,
+        ..Settings::default()
+    })?;
+    decoder.send_data(Some(Data::wrap(parts.concat())))?;
+    let mut hash = Md5::new();
+    loop {
+        match decoder.get_picture() {
+            Ok(picture) => {
+                for plane in rav2d_picture_planes(&picture).planes {
+                    hash.update(&plane);
+                }
+            }
+            Err(Rav2dError::Again) => decoder.send_data(None)?,
+            Err(Rav2dError::Eof) => return Ok(hash.finish()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[test]
+fn grain_access_distinguishes_open_leading_and_ras_units() {
+    use rav2d::Rav2dError::InvalidData;
+
+    let strict_output = |parts: &[&[u8]]| output_md5(parts, true);
+    // Enable grain in both identical SHs and add apply_grain=1, slot=0,
+    // seed=0x1234 on the output following the hidden OLK. The other
+    // headers have room for apply_grain=0 in their existing alignment.
+    let mut open = *include_bytes!("data/open-tip-sef.obu");
+    open[24] |= 0x20;
+    open[100] |= 0x20;
+    let mono = [5, 0x5c, 1, 0x40, 0, 0x20];
+    let output = [
+        0x0c, 0x1c, 0xf4, 0x20, 0x99, 0x08, 0xa0, 0xc0, 0x22, 4, 0x8d, 0, 0x81,
+    ];
+    let old = [&open[..25], &mono, &open[25..101]].concat();
+    assert_eq!(
+        strict_output(&[&old, &open[101..196], &output]),
+        Err(InvalidData)
+    );
+    // Best-effort sequential decoding does not assume a cold start.
+    assert_eq!(
+        output_md5(&[&old, &open[101..196], &output], false).unwrap(),
+        "88dcb64d4550826744c9e02df6faec07"
+    );
+    // Repeating the very same model before the hidden OLK suffices.
+    assert_eq!(
+        strict_output(&[&old, &mono, &open[101..196], &output]).unwrap(),
+        "88dcb64d4550826744c9e02df6faec07"
+    );
+    // A sequential leading frame can still reference the pre-OLK model.
+    let leading = [
+        0x0d, 0x18, 0xf8, 9, 0x91, 8, 0xa0, 0xc0, 0x32, 4, 0x8d, 0, 0x92, 0x59,
+    ];
+    assert_eq!(
+        strict_output(&[&old, &open[101..242], &leading]).unwrap(),
+        "8b67544d79132f3d3ce1c83fb7706ae9"
+    );
+
+    // A RAS requires a fresh or externally supplied model even when its
+    // SH and the reference-layer layout have not changed.
+    let mut ras = *include_bytes!("data/ras-restricted.obu");
+    ras[25] |= 4;
+    ras[775] |= 4;
+    let model = [11, 0x5c, 1, 0xcb, 0xa0, 0x14, 0x7f, 0xd0, 1, 2, 1, 0x60];
+    let header = [
+        0xcb, 3, 0x54, 0xf2, 0x20, 0x88, 0xff, 0xf5, 0x9d, 2, 0x52, 0x81, 0x50, 0x64, 9, 0x1a, 0,
+    ];
+    let old = [&ras[..26], &model, &ras[26..776]].concat();
+    assert_eq!(
+        strict_output(&[&old, &header, &ras[790..1234]]),
+        Err(InvalidData)
+    );
+    assert_eq!(
+        strict_output(&[&old, &model, &header, &ras[790..1234]]).unwrap(),
+        "f7d6880ce90d10b875d8939930bd912f"
+    );
+}
+
+#[test]
+fn tip_as_reference_only_cannot_produce_a_tip_output() {
+    use rav2d::Rav2dError::InvalidData;
+
+    let strict_output = |parts: &[&[u8]]| output_md5(parts, true);
+    // disable_tip_output=1 removes enable_tip_explicit_qp. All preceding
+    // coded frames are still valid, including an implicit output and SEF.
+    let mut leading = *include_bytes!("data/open-tip-sef.obu");
+    assert_eq!(
+        strict_output(&[&leading[..267]]).unwrap(),
+        "4d48ba7f4e2d78ecd13c6bc4eaf131d1"
+    );
+    for at in [18, 94] {
+        leading[at..at + 7].copy_from_slice(&[0x6b, 0xfd, 0xdd, 0xfc, 0x56, 0x56, 0x90]);
+    }
+    assert_eq!(
+        strict_output(&[&leading[..258]]).unwrap(),
+        "7ea6b489b01e3823079e045ac41b0636"
+    );
+    assert_eq!(strict_output(&[&leading[..267]]), Err(InvalidData));
+
+    let mut regular = *include_bytes!("data/mt-delayed-tip.obu");
+    assert_eq!(
+        strict_output(&[&regular[..134]]).unwrap(),
+        "a7d6807568d30487d28fb9563cdd6585"
+    );
+    // TIP is entirely off in this SH. No tile may be carried over.
+    let off = include_bytes!("data/grain-crop-422.obu");
+    assert_eq!(
+        strict_output(&[&off[..285], &regular[120..127]]),
+        Err(InvalidData)
+    );
+    let mut no_motion = regular;
+    no_motion[126] &= !0x40; // use_ref_frame_mvs = 0
+    assert_eq!(strict_output(&[&no_motion[..127]]), Err(InvalidData));
+    regular[34..42].copy_from_slice(&[0xbf, 0xdd, 0xdf, 0xa9, 0x37, 0x32, 0xb4, 0x80]);
+    assert_eq!(
+        strict_output(&[&regular[..120]]).unwrap(),
+        "539989a3e7569423c25c5ac6235850ed"
+    );
+    assert_eq!(strict_output(&[&regular[..127]]), Err(InvalidData));
 }
 
 // AVM 1.0.0 --sb-size=128 --cpu-used=9 --end-usage=q --qp=138

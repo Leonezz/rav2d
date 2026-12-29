@@ -427,7 +427,7 @@ pub struct SequenceHeader {
 
     pub tip: bool,
     /// enable_tip as coded: 0 off, 1 TIP as reference and output, 2 TIP as
-    /// output only. `tip` is `tip_mode != 0`.
+    /// reference only (disable_tip_output). `tip` is `tip_mode != 0`.
     pub tip_mode: u8,
     pub tip_hole_fill: bool,
     pub mv_traj: bool,
@@ -523,7 +523,7 @@ pub struct SeqTiling {
     pub t: TileInfo,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FilmGrainData {
     pub chroma_scaling_from_luma: bool,
     pub num_points: [i32; 3],

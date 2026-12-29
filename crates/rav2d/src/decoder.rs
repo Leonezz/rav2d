@@ -322,7 +322,7 @@ impl Decoder {
         {
             return Err(Rav2dError::InvalidParam);
         }
-        crate::decode::bridge::reconstruct(
+        let result = crate::decode::bridge::reconstruct(
             &mut self.ctx,
             source,
             producer,
@@ -330,7 +330,12 @@ impl Decoder {
             refresh,
             layers,
             first_in_tu,
-        )
+        );
+        if result.is_err() {
+            self.ctx.coded_layers.discard_prefix();
+            self.ctx.fgm.discard_prefix();
+        }
+        result
     }
 
     /// Submit one frame whose source layer maps, valid reference slots or

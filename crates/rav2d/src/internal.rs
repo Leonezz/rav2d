@@ -6,7 +6,7 @@ use crate::dsp::{DSPContext, PalDSPContext, RefmvsDSPContext};
 use crate::env::{BlockContext, SBEdgeCtx};
 use crate::headers::{
     ContentInterpretation, ContentLightLevel, FilmGrainData, FrameHeader, MAX_SEGMENTS,
-    MasteringDisplay, SequenceHeader, WarpedMotionParams,
+    MasteringDisplay, ObuType, SequenceHeader, WarpedMotionParams,
 };
 use crate::levels::{Av2Block, BlockSize, RefPair};
 use crate::lf_mask::{Av2Filter, Av2Restoration, Av2RestorationUnit};
@@ -452,7 +452,7 @@ impl DecoderContext {
 
 /// AV2 §§6.13, 6.17.10.1, 7.3.8.8. A definition carries its own
 /// layout and layer IDs. Only the selected slot must match the picture.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct GrainModel {
     layout: crate::headers::PixelLayout,
     layers: (u8, u8, u8),
@@ -464,9 +464,48 @@ pub(crate) struct FilmGrainModels {
     active: [Option<GrainModel>; 8],
     prefix: [Option<GrainModel>; 8],
     leading: u8,
+    external: u8,
+    // None until the first delimiter or coded picture.
+    updated_in_tu: Option<u8>,
+    open_tu: bool,
 }
 
 impl FilmGrainModels {
+    pub fn delimiter(&mut self) -> crate::error::Result<()> {
+        if self.updated_in_tu.is_none() {
+            // §7.3.7: an initial SH/FGM configuration before the very
+            // first TD is external. Packet boundaries alone mean nothing.
+            for (i, pending) in self.prefix.iter_mut().enumerate() {
+                if let Some(model) = pending.take() {
+                    self.active[i] = Some(model);
+                    self.external |= 1 << i;
+                }
+            }
+        } else if self.prefix.iter().any(Option::is_some) {
+            return Err(crate::Rav2dError::InvalidData);
+        }
+        self.begin_unit();
+        Ok(())
+    }
+
+    pub fn begin_unit(&mut self) {
+        self.updated_in_tu = Some(0);
+        self.open_tu = false;
+    }
+
+    // §§6.13, 7.3.8.1, 7.4. Strict in-band checking cannot assume an
+    // earlier model is supplied externally at a random access point.
+    // Ordinary sequential decoding retains it until superseded.
+    fn unavailable(&self, kind: Option<ObuType>, strict: bool) -> u8 {
+        match kind {
+            Some(ObuType::ClosedLoopKf | ObuType::OpenLoopKf | ObuType::Ras) if strict => {
+                !(self.updated_in_tu.unwrap_or_default() | self.external)
+            }
+            Some(k) if k.leading() => 0,
+            _ => self.leading,
+        }
+    }
+
     pub fn stage(
         &mut self,
         updates: [Option<FilmGrainData>; 8],
@@ -498,21 +537,20 @@ impl FilmGrainModels {
         seq: &SequenceHeader,
         header: &FrameHeader,
         (t, m, x): (u8, u8, u8),
+        strict: bool,
     ) -> crate::error::Result<Option<FilmGrainData>> {
         use crate::Rav2dError::InvalidData;
         if header.film_grain.present == 0 {
             return Ok(None);
         }
         let i = header.film_grain.id as usize;
-        let leading = header
-            .obu_type
-            .is_some_and(crate::headers::ObuType::leading);
+        let unavailable = self.unavailable(header.obu_type, strict);
         let model = self.prefix[i]
             .as_ref()
             .or_else(|| {
                 self.active[i]
                     .as_ref()
-                    .filter(|_| leading || self.leading & (1 << i) == 0)
+                    .filter(|_| unavailable & (1 << i) == 0)
             })
             .ok_or(InvalidData)?;
         let (src_t, src_m, src_x) = model.layers;
@@ -528,20 +566,33 @@ impl FilmGrainModels {
     }
 
     // Prefix changes take effect together after the complete frame.
-    // A leading-only definition cannot survive the first regular frame.
-    pub fn commit(&mut self, leading: bool) {
-        for (i, slot) in self.active.iter_mut().enumerate() {
-            if let Some(model) = self.prefix[i].take() {
-                *slot = Some(model);
-                if leading {
-                    self.leading |= 1 << i;
-                }
-            } else if !leading && self.leading & (1 << i) != 0 {
-                *slot = None;
-            }
+    // Leading TUs following an OLK can use earlier models. Keep them
+    // through the entire OLK TU but never select them for regular frames.
+    pub fn commit(&mut self, kind: Option<ObuType>, strict: bool) {
+        let unavailable = self.unavailable(kind, strict);
+        if kind == Some(ObuType::OpenLoopKf) {
+            self.open_tu = true;
+            self.leading = unavailable;
         }
-        if !leading {
-            self.leading = 0;
+        let updated = self.updated_in_tu.get_or_insert(0);
+        for (i, slot) in self.active.iter_mut().enumerate() {
+            let bit = 1 << i;
+            if let Some(model) = self.prefix[i].take() {
+                let repeated = slot.as_ref() == Some(&model);
+                if !repeated {
+                    self.external &= !bit;
+                }
+                *slot = Some(model);
+                *updated |= bit;
+                if !kind.is_some_and(ObuType::leading) {
+                    self.leading &= !bit;
+                } else if !repeated {
+                    self.leading |= bit;
+                }
+            } else if !self.open_tu && unavailable & bit != 0 {
+                *slot = None;
+                self.leading &= !bit;
+            }
         }
     }
 

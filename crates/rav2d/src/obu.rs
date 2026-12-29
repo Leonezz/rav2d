@@ -1074,6 +1074,11 @@ fn parse_frame_hdr(
         SUBSET_MASKS_UV, SUBSET_MASKS_Y, WIENER_NS_FILTERS,
     };
 
+    // §§5.18, 6.4, 6.17: reference-only TIP cannot be an output OBU.
+    let tip_output = matches!(obu_type, ObuType::LeadingTip | ObuType::Tip);
+    if tip_output && seqhdr.tip_mode != 1 {
+        return Err(Rav2dError::InvalidData);
+    }
     // §6.2.2. Key and switching pictures are always temporal base
     // pictures, including sequences with separate T maps for each M.
     if layers.0 > seqhdr.max_tlayer_id
@@ -1294,7 +1299,7 @@ fn parse_frame_hdr(
         hdr.display_order_hint = display_order(seqhdr, refs, obu_type, &hdr, low, view)?;
         if hdr.frame_type == FrameType::Inter {
             hdr.primary_ref_signaled = gb.get_bit() as u8;
-            if obu_type != ObuType::LeadingTip && obu_type != ObuType::Tip {
+            if !tip_output {
                 hdr.no_cross_frame_context = gb.get_bit() as u8;
             }
             if hdr.primary_ref_signaled != 0 {
@@ -1390,11 +1395,7 @@ fn parse_frame_hdr(
         }
         hdr.has_bothside_refs = (hdr.has_future_refs != 0 && hdr.has_past_refs != 0) as u8;
 
-        if seqhdr.bru
-            && hdr.frame_type == FrameType::Inter
-            && !matches!(obu_type, ObuType::Tip | ObuType::LeadingTip)
-            && gb.get_bit() != 0
-        {
+        if seqhdr.bru && hdr.frame_type == FrameType::Inter && !tip_output && gb.get_bit() != 0 {
             check_bru_order(seqhdr, refs, hdr.display_order_hint, view)?;
             parse_bru(&mut hdr, seqhdr, refs, gb)?;
             if hdr.bru_inactive() {
@@ -1415,7 +1416,7 @@ fn parse_frame_hdr(
 
         hdr.tip.subpel_filter = FilterMode::Sharp8Tap as u8;
         if seqhdr.tip && hdr.n_ref_frames > 1 && hdr.use_ref_frame_mvs != 0 {
-            if obu_type == ObuType::Tip || obu_type == ObuType::LeadingTip {
+            if tip_output {
                 hdr.tip.frame_mode = 2; // output
                 hdr.opfl_refine_type = 2 * (seqhdr.opfl_refine != 0 && seqhdr.tip_refine_mv) as u8;
             } else {
@@ -1525,6 +1526,11 @@ fn parse_frame_hdr(
         }
     }
 
+    // Without motion fields and at least two references the coded
+    // mode cannot be TIP_FRAME_AS_OUTPUT. Never wait for ordinary tiles.
+    if tip_output && !tip_output_frame {
+        return Err(Rav2dError::InvalidData);
+    }
     if !tip_output_frame && !hdr.bru_inactive() {
         // screen content tools
         hdr.allow_screen_content_tools = if seqhdr.screen_content_tools == AdaptiveBoolean::Adaptive
@@ -3196,6 +3202,7 @@ pub fn parse_obus(
                     c.refs[i] = RefState::default();
                 }
                 c.fgm = Default::default();
+                c.fgm.begin_unit();
                 c.ci = None;
             }
             c.seq_hdr = Some(Arc::new(seq_hdr));
@@ -3401,6 +3408,7 @@ pub fn parse_obus(
         }
 
         Some(ObuType::Td) => {
+            c.fgm.delimiter()?;
             c.first_in_tu = true;
         }
 
@@ -3430,7 +3438,6 @@ pub fn parse_obus(
         // A derived SEF adopts the producer's M layer for output, but
         // §6.17.10.1 checks grain against the SEF OBU's own layer.
         let layers = (tlayer_id as u8, mlayer_id as u8, xlayer_id as u8);
-        let leading = fh.obu_type.is_some_and(ObuType::leading);
         if fh.show_existing_frame != 0 {
             let idx = fh.existing_frame_idx as usize;
             if c.refs[idx].p.frame_hdr.is_none() {
@@ -3442,9 +3449,9 @@ pub fn parse_obus(
                 Some(p) if p.has_data() => p.clone(),
                 _ => return Err(Rav2dError::InvalidData),
             };
-            let grain = c.fgm.select(seq, &fh, layers)?;
+            let grain = c.fgm.select(seq, &fh, layers, c.strict_std_compliance)?;
             crate::decode::output::redisplay(c, ref_pic, &fh, grain);
-            c.fgm.commit(leading);
+            c.fgm.commit(fh.obu_type, c.strict_std_compliance);
             c.frame_hdr = None;
         } else {
             let total_tiles = fh.tiling.t.cols as i32 * fh.tiling.t.rows as i32;
@@ -3454,7 +3461,7 @@ pub fn parse_obus(
                 if !frame_without_data && c.n_tile_data == 0 {
                     return Err(Rav2dError::InvalidData);
                 }
-                let grain = c.fgm.select(seq, &fh, layers)?;
+                let grain = c.fgm.select(seq, &fh, layers, c.strict_std_compliance)?;
                 // Run the single-threaded frame decode. A decode failure aborts
                 // parsing and surfaces to the caller, matching dav2d
                 // (`if ((res = dav2d_submit_frame(c)) < 0) return res;`,
@@ -3468,7 +3475,7 @@ pub fn parse_obus(
                     }
                     return Err(Rav2dError::InvalidData);
                 }
-                c.fgm.commit(leading);
+                c.fgm.commit(fh.obu_type, c.strict_std_compliance);
                 c.discard_tile_groups();
             }
         }
@@ -4820,18 +4827,18 @@ mod tests {
         let source = (1, 1, 2);
         slots.stage(updates, seq.layout, source).unwrap();
         // The producer's derived M layer is 0. The SEF itself is in M=1.
-        assert!(slots.select(&seq, &sef, source).unwrap().is_some());
+        assert!(slots.select(&seq, &sef, source, true).unwrap().is_some());
         for layers in [(0, 1, 2), (1, 0, 2), (1, 1, 3)] {
-            assert!(slots.select(&seq, &sef, layers).is_err());
+            assert!(slots.select(&seq, &sef, layers, true).is_err());
         }
-        slots.commit(true);
-        assert!(slots.select(&seq, &sef, source).unwrap().is_some());
+        slots.commit(sef.obu_type, true);
+        assert!(slots.select(&seq, &sef, source, true).unwrap().is_some());
         // §7.3.8.1 requires availability even if leading units were dropped.
         sef.obu_type = Some(ObuType::Sef);
-        assert!(slots.select(&seq, &sef, source).is_err());
+        assert!(slots.select(&seq, &sef, source, true).is_err());
         slots.stage(updates, seq.layout, source).unwrap();
-        slots.commit(false);
-        assert!(slots.select(&seq, &sef, source).unwrap().is_some());
+        slots.commit(sef.obu_type, true);
+        assert!(slots.select(&seq, &sef, source, true).unwrap().is_some());
     }
 
     #[test]

@@ -72,7 +72,11 @@ pub(crate) fn reconstruct(
         Arc::new(hdr),
         first_in_tu || ctx.first_in_tu,
     )?;
-    ctx.fgm.commit(false);
+    if first_in_tu {
+        ctx.fgm.begin_unit();
+    }
+    ctx.fgm
+        .commit(Some(ObuType::Bridge), ctx.strict_std_compliance);
     ctx.coded_layers = layers;
     Ok(picture)
 }
