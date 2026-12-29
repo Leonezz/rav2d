@@ -9522,7 +9522,19 @@ fn recon_b_intra<BD: crate::pixel::BitDepth>(
                         };
                         let sdp_active = lbs2 == BlockSize::Invalid;
                         recon_b_intra_chroma_phase(
-                            recon, msac, cdf_m, a, l, b, sub_cbx, sub_cby, ccbs, sdp_active, fi, ph,
+                            recon,
+                            msac,
+                            cdf_m,
+                            a,
+                            l,
+                            b,
+                            (sub_bx, sub_by),
+                            sub_cbx,
+                            sub_cby,
+                            ccbs,
+                            sdp_active,
+                            fi,
+                            ph,
                         )?;
                     }
                 }
@@ -9615,8 +9627,20 @@ fn recon_b_intra<BD: crate::pixel::BitDepth>(
             }
         }
         let sdp_active = lbs == BlockSize::Invalid;
-        recon_b_intra_chroma(
-            recon, msac, cdf_m, a, l, b, cbx, cby, cbs, intrabc, sdp_active, fi,
+        recon_b_intra_chroma_phase(
+            recon,
+            msac,
+            cdf_m,
+            a,
+            l,
+            b,
+            (bx, by),
+            cbx,
+            cby,
+            cbs,
+            sdp_active,
+            fi,
+            ChromaPhase::Both,
         )?;
     }
     Ok(())
@@ -16498,36 +16522,6 @@ enum ChromaPhase {
     ReconOnly,
 }
 
-fn recon_b_intra_chroma<BD: crate::pixel::BitDepth>(
-    recon: &mut ReconCtx<BD>,
-    msac: &mut MsacContext,
-    cdf_m: &mut CdfModeContext,
-    a: &mut BlockContext,
-    l: &mut BlockContext,
-    b: &Av2Block,
-    cbx: i32,
-    cby: i32,
-    cbs: BlockSize,
-    _intrabc: bool,
-    sdp_active: bool,
-    fi: &SbFrameInfo,
-) -> Result<(), ()> {
-    recon_b_intra_chroma_phase(
-        recon,
-        msac,
-        cdf_m,
-        a,
-        l,
-        b,
-        cbx,
-        cby,
-        cbs,
-        sdp_active,
-        fi,
-        ChromaPhase::Both,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn recon_b_intra_chroma_phase<BD: crate::pixel::BitDepth>(
     recon: &mut ReconCtx<BD>,
@@ -16536,6 +16530,7 @@ fn recon_b_intra_chroma_phase<BD: crate::pixel::BitDepth>(
     a: &mut BlockContext,
     l: &mut BlockContext,
     b: &Av2Block,
+    (bx, by): (i32, i32),
     cbx: i32,
     cby: i32,
     cbs: BlockSize,
@@ -16648,13 +16643,15 @@ fn recon_b_intra_chroma_phase<BD: crate::pixel::BitDepth>(
                 let mut x = 0;
                 while x < cw4ss {
                     let i = (y * cbw4ss as i32 + x) as usize;
-                    // Seed from the luma txtp_map like dav2d (`uv_txtp = y_txtp`,
-                    // recon_tmpl.c:3623/3635). Intra blocks derive their own type,
-                    // but IntraBC chroma is coded as inter and keeps this seed.
-                    let (sy, sx) = if !sdp_active && b.bs == b.cbs {
-                        (cby + (y << ss_ver), cbx + (x << ss_hor))
+                    // AV2 §5.20.7.29: IntraBC inherits the luma transform at
+                    // the chroma TU, clamped to the current luma block. A
+                    // shared chroma block may start in an earlier sibling.
+                    let (sx, sy) = if lossless
+                        && (recon.frm_hdr.is_key_or_intra() || (bx, by) != (cbx, cby))
+                    {
+                        (bx, by)
                     } else {
-                        (cby, cbx)
+                        ((cbx + (x << ss_hor)).max(bx), (cby + (y << ss_ver)).max(by))
                     };
                     let mut txtp: u16 =
                         recon.scratch.txtp_map[(sy & 15) as usize * 16 + (sx & 15) as usize];

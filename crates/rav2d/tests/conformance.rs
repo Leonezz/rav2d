@@ -3398,6 +3398,16 @@ fn bit_exact_large_chroma_blocks() {
             (32, 72, 10, 2),
             "1b12584e790daa9873eaf529bd53b92c",
         ),
+        // First TU of AVM 1.0.0 --i422 --bit-depth=10 --qp=112
+        // --cpu-used=9 --lag-in-frames=0 --enable-sdp=0 --enable-extended-sdp=0.
+        // Plane p: 180 + 600*((x/3+y/3+p)%2) + (x+y)%4, integer division.
+        // IntraBC luma at (5,1) shares chroma with (4,1), but their
+        // transform types differ (§5.20.7.29).
+        (
+            "intrabc-shared-422-10bit.obu",
+            (34, 38, 10, 2),
+            "591b1c2b4c184a8831fefdde63633917",
+        ),
         // A wide I422 block uses one 64x64 chroma transform. Larger
         // blocks derive the V skip context from the full chroma size.
         (
