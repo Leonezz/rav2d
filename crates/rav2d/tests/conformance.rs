@@ -3363,6 +3363,90 @@ fn bit_exact_rightmost_top_at_superblock_edge() {
     }
 }
 
+// AVM 1.0.0 --film-grain-test=1. Per-plane metadata describes the
+// visible reconstruction. Hash avmdec --rawvideo with and without
+// --skip-film-grain. The 32x32 coded frame has a 29x29 output window
+// starting at (2, 1) for I422 and (1, 1) for I444.
+#[test]
+fn bit_exact_cropped_film_grain() {
+    for (name, layout, depth, raw, display) in [
+        (
+            "grain-crop-422.obu",
+            2,
+            8,
+            "6620e1a4c177e94529bc0e727d3df1e4",
+            "5079b1fa7f4fc49ce64902a86e501379",
+        ),
+        (
+            "grain-crop-422-10bit.obu",
+            2,
+            10,
+            "bd70147bca119a6538c22ee206dc64c0",
+            "ec556707ca6e2024db325a18478f4e02",
+        ),
+        (
+            "grain-crop-444.obu",
+            3,
+            8,
+            "d81a26e0fff0baed1021a29aed8df827",
+            "c23c7489aa0a1aa6b27faf96342662b5",
+        ),
+        (
+            "grain-crop-444-10bit.obu",
+            3,
+            10,
+            "c61270007928cff34deda0e13da23702",
+            "5962ea08f2bf418bdc0dfa8da09f274d",
+        ),
+    ] {
+        for threads in [1, 4] {
+            let decoded = rav2d_decode_threads(&data(name), threads, false);
+            let grained = rav2d_decode_threads(&data(name), threads, true);
+            assert_eq!(decoded.len(), grained.len(), "{name}");
+            let mut raw_hash = Md5::new();
+            let mut display_hash = Md5::new();
+            for (a, b) in decoded.iter().zip(&grained) {
+                for frame in [a, b] {
+                    assert_eq!(
+                        (frame.w, frame.h, frame.bpc, frame.layout),
+                        (32, 32, depth, layout)
+                    );
+                }
+                for plane in 0..3 {
+                    let bps = if depth == 8 { 1 } else { 2 };
+                    let sx = usize::from(layout == 2 && plane != 0);
+                    let stride = (32 >> sx) * bps;
+                    let start = if layout == 2 && plane == 0 {
+                        2 * bps
+                    } else {
+                        bps
+                    };
+                    let end = start + ((29 + sx) >> sx) * bps;
+                    for y in 0..32 {
+                        let row = y * stride..(y + 1) * stride;
+                        let src = &a.planes[plane][row.clone()];
+                        let dst = &b.planes[plane][row];
+                        if (1..30).contains(&y) {
+                            raw_hash.update(&src[start..end]);
+                            display_hash.update(&dst[start..end]);
+                            assert_eq!(&src[..start], &dst[..start]);
+                            assert_eq!(&src[end..], &dst[end..]);
+                        } else {
+                            assert_eq!(src, dst);
+                        }
+                    }
+                }
+            }
+            assert_eq!(raw_hash.finish(), raw, "{name} with {threads} threads");
+            assert_eq!(
+                display_hash.finish(),
+                display,
+                "{name} with {threads} threads"
+            );
+        }
+    }
+}
+
 // AVM 1.0.0 --sb-size=128 --cpu-used=9 --end-usage=q --qp=138
 // --lag-in-frames=0 --enable-tip=0, one input frame with --limit=2.
 // Plane p = 0, 1, 2 is constant 60 + 44*p, except for split-* where

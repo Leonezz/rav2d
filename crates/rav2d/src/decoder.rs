@@ -468,7 +468,7 @@ impl Decoder {
         // (`n_tc == 1` keeps the byte-identical sequential path).
         if self.ctx.apply_grain && crate::decode::picture_has_grain(&pic) {
             let grained =
-                crate::decode::apply_grain_to_picture_mt(&pic, self.n_tc, self.allocator.clone());
+                crate::decode::apply_grain_to_picture_mt(&pic, self.n_tc, self.allocator.clone())?;
             pic.unref();
             return Ok(grained);
         }

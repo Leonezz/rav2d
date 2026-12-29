@@ -414,7 +414,7 @@ pub fn fguv_32x32xn<P: Pixel>(
     stride: usize,
     data: &FilmGrainData,
     in_seed: u32,
-    pw: usize,
+    luma_width: usize,
     scaling: &[u8],
     grain_lut: &[[i16; GRAIN_WIDTH]],
     bh: i32,
@@ -427,6 +427,7 @@ pub fn fguv_32x32xn<P: Pixel>(
     sy: usize,
     bitdepth: u32,
 ) {
+    let pw = (luma_width + sx) >> sx;
     let rows = 1 + (data.overlap_flag && row_num > 0) as usize;
     let bitdepth_min_8 = bitdepth as i32 - 8;
     let grain_ctr = 128 << bitdepth_min_8;
@@ -494,7 +495,8 @@ pub fn fguv_32x32xn<P: Pixel>(
                 let lx = (bx + $x as usize) << sx;
                 let ly = ($y as usize) << sy;
                 let luma = Into::<i32>::into(luma_row[ly * luma_stride + lx]);
-                let avg: i32 = if sx != 0 {
+                // §7.21.7.5 repeats the final visible luma sample for odd widths.
+                let avg: i32 = if sx != 0 && lx + 1 < luma_width {
                     (luma + Into::<i32>::into(luma_row[ly * luma_stride + lx + 1]) + 1) >> 1
                 } else {
                     luma
@@ -752,7 +754,6 @@ pub fn apply_grain_row<P: Pixel>(
 
     // Chroma block height (dav2d `bh = (imin(out->p.h - row*bs, bs) + ss_y) >> ss_y`).
     let ch = (((h - row_start).min(bs) + ss_y as usize) >> ss_y as usize) as i32;
-    let cw = (w + ss_x as usize) >> ss_x as usize;
     let uv_off = (row_start >> (ss_y as usize)) * uv_stride.unsigned_abs();
     let luma_off = row_start * y_stride.unsigned_abs();
 
@@ -764,7 +765,7 @@ pub fn apply_grain_row<P: Pixel>(
             uv_stride.unsigned_abs(),
             fgd,
             seed,
-            cw,
+            w,
             uv_scaling,
             &grain_lut.u,
             ch,
@@ -787,7 +788,7 @@ pub fn apply_grain_row<P: Pixel>(
             uv_stride.unsigned_abs(),
             fgd,
             seed,
-            cw,
+            w,
             uv_scaling,
             &grain_lut.v,
             ch,
@@ -1265,7 +1266,7 @@ mod tests {
             stride,
             &data,
             100,
-            pw,
+            pw * 2,
             &scaling,
             &grain_lut,
             bh,
@@ -1301,6 +1302,37 @@ mod tests {
         );
         let modified = dst.iter().zip(src.iter()).any(|(&d, &s)| d != s);
         assert!(modified);
+    }
+
+    #[test]
+    fn odd_width_chroma_scaling_repeats_the_visible_edge() {
+        let mut data = make_fgy_data();
+        data.chroma_scaling_from_luma = true;
+        let mut scaling = [0u8; 256];
+        scaling[200] = 128;
+        let grain = [[32i16; GRAIN_WIDTH]; GRAIN_HEIGHT];
+        let mut dst = [0u8; 2];
+        // The cropped-away 0 must never be averaged with the last 200.
+        fguv_32x32xn(
+            &mut dst,
+            &[100, 100],
+            2,
+            &data,
+            100,
+            3,
+            &scaling,
+            &grain,
+            1,
+            0,
+            &[0, 0, 200, 0],
+            4,
+            0,
+            false,
+            1,
+            0,
+            8,
+        );
+        assert_eq!(dst, [100, 116]);
     }
 
     #[test]

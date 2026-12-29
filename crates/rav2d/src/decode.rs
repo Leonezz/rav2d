@@ -4953,6 +4953,28 @@ pub(crate) fn picture_has_grain(pic: &crate::picture::Picture) -> bool {
     }
 }
 
+// AV2 §§5.18.4.4 and 6.17.4.4: scale each offset separately to
+// this picture, then check alignment and the visible extent.
+fn grain_axis(
+    size: usize,
+    max_size: i32,
+    before: u32,
+    after: u32,
+    subsampled: bool,
+) -> crate::error::Result<(usize, usize)> {
+    use crate::error::Rav2dError::InvalidData;
+    if max_size <= 0 || before >= max_size as u32 || after >= max_size as u32 {
+        return Err(InvalidData);
+    }
+    let scale = |offset: u32| (u64::from(offset) * size as u64 / max_size as u64) as usize;
+    let start = scale(before);
+    let end = size - scale(after);
+    if start >= end || (subsampled && start & 1 != 0) {
+        return Err(InvalidData);
+    }
+    Ok((start, end - start))
+}
+
 /// Produce a display copy of `src` with film grain synthesised into it, mirroring
 /// dav2d's `dav2d_apply_grain` (lib.c) + `dav2d_apply_grain_8bpc` (fg_apply): the
 /// reconstruction/reference copy stays ungrained (grain is display-only and must
@@ -4964,7 +4986,7 @@ pub(crate) fn picture_has_grain(pic: &crate::picture::Picture) -> bool {
 pub(crate) fn apply_grain_to_picture(
     src: &crate::picture::Picture,
     allocator: std::sync::Arc<dyn crate::picture::PicAllocator>,
-) -> crate::picture::Picture {
+) -> crate::error::Result<crate::picture::Picture> {
     apply_grain_to_picture_mt(src, 1, allocator)
 }
 
@@ -4976,12 +4998,12 @@ pub(crate) fn apply_grain_to_picture_mt(
     src: &crate::picture::Picture,
     n_threads: u32,
     allocator: std::sync::Arc<dyn crate::picture::PicAllocator>,
-) -> crate::picture::Picture {
+) -> crate::error::Result<crate::picture::Picture> {
+    use crate::error::Rav2dError;
     let fgd = match src.fgm {
         Some(f) => f,
-        None => return clone_picture_mt(src, n_threads, allocator),
+        None => return Ok(clone_picture_mt(src, n_threads, allocator)),
     };
-    let dst = clone_picture_mt(src, n_threads, allocator);
     let seed = src
         .frame_hdr
         .as_ref()
@@ -4995,18 +5017,44 @@ pub(crate) fn apply_grain_to_picture_mt(
     );
     let has_chroma = src.p.layout != crate::headers::PixelLayout::I400;
 
-    let y_stride = src.stride[0];
-    let uv_stride = src.stride[1];
-    let aligned_h = (src.p.h as usize + 127) & !127;
-    let y_sz = y_stride.unsigned_abs() * aligned_h;
-    let uv_sz = uv_stride.unsigned_abs() * (aligned_h >> ss_ver as usize);
+    // §7.21.2 prepares the visible output before grain synthesis.
+    // Keep the original picture dimensions and the ungrained borders.
+    let (w, h) = (src.p.w as usize, src.p.h as usize);
+    let ((left, width), (top, height)) =
+        if let Some(seq) = src.seq_hdr.as_ref().filter(|seq| seq.crop.enabled) {
+            (
+                grain_axis(w, seq.max_width, seq.crop.left, seq.crop.right, ss_hor)?,
+                grain_axis(h, seq.max_height, seq.crop.top, seq.crop.bottom, ss_ver)?,
+            )
+        } else {
+            ((0, w), (0, h))
+        };
+    let dst = clone_picture_mt(src, n_threads, allocator);
+    if !dst.has_data() {
+        return Err(Rav2dError::OutOfMemory);
+    }
+    let [y_stride, uv_stride] = src.stride;
+    if dst.stride != src.stride || y_stride <= 0 || (has_chroma && uv_stride <= 0) {
+        return Err(Rav2dError::InvalidParam);
+    }
+    let bpc = src.bytes_per_sample();
+    let y_sz = (h - 1) * y_stride as usize + w * bpc;
+    let uv_sz = if has_chroma {
+        ((h - 1) >> ss_ver as usize) * uv_stride as usize
+            + ((w + ss_hor as usize) >> ss_hor as usize) * bpc
+    } else {
+        0
+    };
+    let y_off = top * y_stride as usize / bpc + left;
+    let uv_off = if has_chroma {
+        (top >> ss_ver as usize) * uv_stride as usize / bpc + (left >> ss_hor as usize)
+    } else {
+        0
+    };
 
-    // SAFETY: every plane allocation spans `stride * aligned_h` (chroma
-    // `>> ss_ver`) bytes (DefaultPicAllocator); the grain kernels index within
-    // `row * 32 * stride` for `h` rows, which stays inside that span. `src` and
-    // `dst` are distinct allocations so the slices never alias. For HBD the
-    // byte allocation is reinterpreted as `u16` samples and all strides/sizes
-    // are converted from bytes to samples.
+    // SAFETY: both allocations have the same positive strides. Each
+    // slice ends at the last coded sample, within the allocator's plane.
+    // The output copy is distinct and HBD rows are aligned to u16.
     macro_rules! run_apply_grain {
         ($Pixel:ty) => {{
             let bps = std::mem::size_of::<$Pixel>();
@@ -5048,17 +5096,17 @@ pub(crate) fn apply_grain_to_picture_mt(
                 };
 
                 crate::filmgrain::apply_grain_mt(
-                    dst_y,
-                    dst_u,
-                    dst_v,
-                    src_y,
-                    src_u,
-                    src_v,
+                    &mut dst_y[y_off..],
+                    &mut dst_u[uv_off..],
+                    &mut dst_v[uv_off..],
+                    &src_y[y_off..],
+                    &src_u[uv_off..],
+                    &src_v[uv_off..],
                     y_stride / bps as isize,
                     uv_stride / bps as isize,
                     &fgd,
-                    src.p.w as usize,
-                    src.p.h as usize,
+                    width,
+                    height,
                     seed,
                     ss_hor,
                     ss_ver,
@@ -5074,7 +5122,7 @@ pub(crate) fn apply_grain_to_picture_mt(
         run_apply_grain!(u8);
     }
 
-    dst
+    Ok(dst)
 }
 
 fn get_snglref_ctx(
@@ -19451,6 +19499,17 @@ mod tests {
                 bawp_ab: [(256, 0); 3],
             };
         };
+    }
+
+    #[test]
+    fn grain_crop_uses_scaled_offsets_and_chroma_alignment() {
+        use crate::error::Rav2dError::InvalidData;
+        // A scaled frame rounds both offsets down independently.
+        assert_eq!(grain_axis(17, 32, 4, 3, true), Ok((2, 14)));
+        assert_eq!(grain_axis(17, 32, 2, 3, true), Err(InvalidData));
+        assert_eq!(grain_axis(17, 32, 2, 3, false), Ok((1, 15)));
+        assert_eq!(grain_axis(32, 32, 16, 16, false), Err(InvalidData));
+        assert_eq!(grain_axis(32, 32, u32::MAX, 0, false), Err(InvalidData));
     }
 
     #[test]
