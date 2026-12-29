@@ -12,11 +12,8 @@ type Result<T> = std::result::Result<T, Rav2dError>;
 
 /// Resolve a reference-bank slot by index, rejecting out-of-range indices.
 ///
-/// `hdr.refidx` entries are read from the bitstream, and on the
-/// RAS/open-loop-keyframe path they hold long-term frame ids that can exceed
-/// the 8-slot reference bank. The C reference indexes `c->refs` with these
-/// directly and relies on a later null check; a memory-safe port must bounds
-/// check first. A negative `i8` widens to a huge `usize`, so `get` rejects it.
+/// `hdr.refidx` holds physical indices, not long-term IDs. Unused
+/// prediction positions may carry a negative sentinel.
 #[inline]
 fn ref_slot(refs: &[RefState; crate::headers::NUM_REF_FRAMES], idx: i32) -> Result<&RefState> {
     usize::try_from(idx)
@@ -949,7 +946,9 @@ fn display_order(
     if offset >= 0 {
         order += (offset / period + 1) * period;
     }
-    if order >= 1 << (DISPLAY_ORDER_HINT_BITS - 1) {
+    // §7.4.5: sequential decoding and random access must agree on
+    // the order of an unrestricted RAS relative to imported pictures.
+    if order >= 1 << (DISPLAY_ORDER_HINT_BITS - 1) || (kind == ObuType::Ras && order >= period) {
         return Err(Rav2dError::InvalidData);
     }
     Ok(order)
@@ -1049,6 +1048,52 @@ fn read_refresh(gb: &mut GetBits, seq: &SequenceHeader, kind: FrameType) -> Resu
     Ok(1 << idx)
 }
 
+/// §§6.17, 7.4.5. Resolve every declared ID, even for an intra-coded
+/// RAS. Only those live slots can appear in its prediction list.
+fn read_ras_refresh(
+    gb: &mut GetBits,
+    seq: &SequenceHeader,
+    refs: &[RefState; NUM_REF_FRAMES],
+    hdr: &mut FrameHeader,
+    available: u16,
+) -> Result<u16> {
+    let mut missing = hdr.long_term_ids;
+    let mut listed = 0;
+    let mut short_term = 0;
+    for (index, slot) in refs[..usize::from(seq.ref_frames)].iter().enumerate() {
+        let Some(source) = slot.p.frame_hdr.as_deref() else {
+            continue;
+        };
+        let bit = 1 << index;
+        if available & bit == 0 || source.invalidated_alias(index) {
+            continue;
+        }
+        if source.ltr_id >= 0 {
+            let id = 1u128 << source.ltr_id;
+            if hdr.long_term_ids & id != 0 {
+                missing &= !id;
+                listed |= bit;
+            }
+        } else if seq.affected_by_switch(source.mlayer_id, hdr.mlayer_id) {
+            short_term |= bit;
+        }
+    }
+    if missing != 0 {
+        return Err(Rav2dError::InvalidData);
+    }
+    hdr.refresh_frame_flags = if seq.max_mlayer_id == 0 {
+        ((1u32 << seq.ref_frames) - 1) as u16 & !listed
+    } else {
+        read_refresh(gb, seq, FrameType::Switch)?
+    };
+    if short_term & !hdr.refresh_frame_flags != 0
+        || (hdr.refresh_frame_flags == 0 && hdr.show_immediate == 0)
+    {
+        return Err(Rav2dError::InvalidData);
+    }
+    Ok(listed)
+}
+
 /// Derive a read-only view of the next reference map. A split header
 /// may still fail before its tiles arrive, so only commit in output::begin.
 enum HeaderAccess {
@@ -1079,6 +1124,10 @@ fn parse_frame_hdr(
     if tip_output && seqhdr.tip_mode != 1 {
         return Err(Rav2dError::InvalidData);
     }
+    // §6.4.1 applies even when no long-term picture is imported.
+    if obu_type == ObuType::Ras && seqhdr.number_of_bits_for_lt_frame_id == 0 {
+        return Err(Rav2dError::InvalidData);
+    }
     // §6.2.2. Key and switching pictures are always temporal base
     // pictures, including sequences with separate T maps for each M.
     if layers.0 > seqhdr.max_tlayer_id
@@ -1096,7 +1145,7 @@ fn parse_frame_hdr(
     // slots participate in implicit ranking. The first regular picture
     // in a later TU drops the old map before expanding its order hint.
     let projected = matches!(input, Some(HeaderAccess::Projected(_)));
-    let (view, explicit, implicit) = match input {
+    let (view, mut explicit, implicit) = match input {
         None => (None, u16::MAX, u16::MAX),
         Some(HeaderAccess::Projected(view)) => (Some(view), u16::MAX, u16::MAX),
         Some(HeaderAccess::Open {
@@ -1311,18 +1360,14 @@ fn parse_frame_hdr(
     // refresh_frame_flags
     if obu_type == ObuType::ClosedLoopKf && seqhdr.max_mlayer_id == 0 {
         hdr.refresh_frame_flags = ((1u32 << seqhdr.ref_frames) - 1) as u16;
-    } else if obu_type == ObuType::Ras && seqhdr.max_mlayer_id == 0 {
-        // §5.18.2: preserve exactly the listed long-term references.
-        for (index, slot) in refs[..usize::from(seqhdr.ref_frames)].iter().enumerate() {
-            if !slot.p.frame_hdr.as_ref().is_some_and(|source| {
-                view.is_none_or(|v| v.valid_slots & (1 << index) != 0)
-                    && !source.invalidated_alias(index)
-                    && source.ltr_id >= 0
-                    && hdr.long_term_ids & (1 << source.ltr_id) != 0
-            }) {
-                hdr.refresh_frame_flags |= 1 << index;
-            }
-        }
+    } else if obu_type == ObuType::Ras {
+        explicit = read_ras_refresh(
+            gb,
+            seqhdr,
+            refs,
+            &mut hdr,
+            view.map_or(u16::MAX, |v| v.valid_slots),
+        )?;
     } else {
         hdr.refresh_frame_flags = read_refresh(gb, seqhdr, hdr.frame_type)?;
     }
@@ -1344,11 +1389,18 @@ fn parse_frame_hdr(
                 return Err(Rav2dError::InvalidData);
             }
             for n in 0..hdr.n_ref_frames as usize {
-                hdr.refidx[n] = gb.get_bits(seqhdr.ref_frames_log2 as i32) as i8;
-                if hdr.refidx[n] as u8 >= seqhdr.ref_frames || explicit & (1 << hdr.refidx[n]) == 0
+                let index = gb.get_bits(seqhdr.ref_frames_log2 as i32) as usize;
+                if index >= usize::from(seqhdr.ref_frames)
+                    || explicit & (1 << index) == 0
+                    || refs[index]
+                        .p
+                        .frame_hdr
+                        .as_ref()
+                        .is_none_or(|source| source.invalidated_alias(index))
                 {
                     return Err(Rav2dError::InvalidData);
                 }
+                hdr.refidx[n] = index as i8;
             }
         } else {
             implicit_refs = true;

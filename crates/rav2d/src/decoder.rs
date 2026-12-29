@@ -1052,6 +1052,251 @@ mod tests {
         }
     }
 
+    mod ras {
+        use super::*;
+
+        // AVM 1.0.0, 64x64 I420. The prediction residue is +7, so a
+        // surviving LT picture (71) and the RAS (113) are distinguishable.
+        const HEAD: &[u8] = &[
+            0x01, 0x08, 0x17, 0x04, 0x80, 0x0a, 0x00, 0x15, 0x7f, 0xfc, 0x1e, 0x60, 0x00, 0x00,
+            0x0e, 0x6e, 0xe6, 0xb3, 0x9a, 0xbf, 0x1b, 0x9f, 0x52, 0x6e, 0x65, 0x69,
+        ];
+        const KEY: &[u8] = &[
+            0x13, 0x10, 0xe6, 0x00, 0x11, 0x80, 0x00, 0x00, 0x13, 0xaa, 0xb4, 0x87, 0x2f, 0x4d,
+            0x32, 0xd4, 0x81, 0xa0, 0x92, 0x40,
+        ];
+        const P: &[u8] = &[
+            0x01, 0x08, 0x0e, 0x1c, 0xf8, 0x12, 0x05, 0x22, 0x20, 0xee, 0x1e, 0x00, 0x60, 0x09,
+            0x52, 0x84, 0x80,
+        ];
+        const SEF: &[u8] = &[1, 8, 3, 0x30, 0xc0, 0x14];
+
+        // The same intra tile with different import and prediction lists.
+        const EMPTY: &[u8] = &[0x16, 0x54, 0xe1, 0x02, 0x3f, 0xfc, 0xd0, 0x03, 0xc0, 0x18];
+        const IMPORT: &[u8] = &[
+            0x17, 0x54, 0xe2, 0x20, 0x47, 0xff, 0x9a, 0x00, 0x78, 0x03, 0x00,
+        ];
+        const LISTED: &[u8] = &[
+            0x17, 0x54, 0xe2, 0x20, 0x48, 0xff, 0xf3, 0x40, 0x0f, 0x00, 0x60,
+        ];
+
+        fn ras(header: &[u8], restricted: bool) -> Vec<u8> {
+            let mut data = header.to_vec();
+            if restricted {
+                data[2] |= 0x10;
+            }
+            data.extend([
+                0xd9, 0x52, 0x5d, 0x43, 0xb2, 0x05, 0x7c, 0x10, 0x3c, 0x58, 0xca, 0xc8, 0x10,
+            ]);
+            data
+        }
+
+        fn decoder() -> Decoder {
+            Decoder::open(&Settings {
+                n_threads: 1,
+                strict_std_compliance: true,
+                ..Default::default()
+            })
+            .unwrap()
+        }
+
+        fn submit(d: &mut Decoder, data: &[u8]) -> Result<Picture, Rav2dError> {
+            d.send_data(Some(Data::wrap(data.to_vec())))?;
+            d.get_picture()
+        }
+
+        fn picture(d: &mut Decoder, data: &[u8], luma: u8) -> Picture {
+            let pic = submit(d, data).unwrap();
+            for (plane, value) in [luma, 96, 160].into_iter().enumerate() {
+                let mut count = 0;
+                for row in pic.plane_rows_u8(plane) {
+                    assert!(row.iter().all(|&x| x == value));
+                    count += row.len();
+                }
+                assert_eq!(count, if plane == 0 { 4096 } else { 1024 });
+            }
+            pic
+        }
+
+        fn warm() -> Decoder {
+            let mut d = decoder();
+            picture(&mut d, &[HEAD, KEY].concat(), 71);
+            d
+        }
+
+        #[test]
+        fn cold_entry_retains_only_the_first_refreshed_slot() {
+            for restricted in [false, true] {
+                let mut d = decoder();
+                assert_eq!(submit(&mut d, HEAD).err(), Some(Rav2dError::Again));
+                let pic = picture(&mut d, &ras(EMPTY, restricted), 113);
+                assert_eq!(pic.frame_hdr.as_ref().unwrap().refresh_frame_flags, 0xff);
+                picture(&mut d, P, 120);
+
+                for (packet, offset, bit) in [(P, 7, 4), (SEF, 4, 8)] {
+                    let mut d = decoder();
+                    picture(&mut d, &[HEAD, &ras(EMPTY, restricted)].concat(), 113);
+                    let mut alias = packet.to_vec();
+                    alias[offset] |= bit; // ref_frame_idx or frame_to_show_map_idx = 1
+                    assert_eq!(submit(&mut d, &alias).err(), Some(Rav2dError::InvalidData));
+                }
+            }
+        }
+
+        #[test]
+        fn imports_are_required_even_without_prediction() {
+            let mut hidden = KEY.to_vec();
+            hidden[2..6].copy_from_slice(&[0xe4, 0, 0x08, 0xc0]);
+            for restricted in [false, true] {
+                let frame = ras(IMPORT, restricted);
+                let mut d = decoder();
+                assert_eq!(
+                    submit(&mut d, &[HEAD, &frame].concat()).err(),
+                    Some(Rav2dError::InvalidData)
+                );
+                assert!(d.ctx.refs.iter().all(|r| r.p.frame_hdr.is_none()));
+                d.flush();
+                let pic = picture(&mut d, &[HEAD, &hidden, &frame].concat(), 113);
+                assert_eq!(pic.frame_hdr.as_ref().unwrap().refresh_frame_flags, 0xfe);
+                picture(&mut d, P, 78);
+
+                let mut d = warm();
+                let mut wrong = frame.clone();
+                wrong[3] |= 0x40; // only LT 0 is present
+                assert_eq!(
+                    submit(&mut d, &[HEAD, &wrong].concat()).err(),
+                    Some(Rav2dError::InvalidData)
+                );
+                assert!(!d.ctx.refs[0].restricted);
+                picture(&mut d, &frame, 113);
+                if restricted {
+                    assert_eq!(submit(&mut d, SEF).err(), Some(Rav2dError::InvalidData));
+                } else {
+                    picture(&mut d, SEF, 71);
+                }
+            }
+        }
+
+        #[test]
+        fn ras_predictions_must_name_live_imports() {
+            let duplicate = &[
+                0x17, 0x54, 0xe4, 0x04, 0x09, 0x1f, 0xfe, 0x68, 0x01, 0xe0, 0x0c,
+            ];
+            let unlisted = &[
+                0x17, 0x54, 0xe1, 0x02, 0x47, 0xff, 0x9a, 0x00, 0x78, 0x03, 0x00,
+            ];
+            for restricted in [false, true] {
+                for header in [LISTED, duplicate] {
+                    let mut d = warm();
+                    picture(&mut d, &[HEAD, &ras(header, restricted)].concat(), 113);
+                    picture(&mut d, P, 78);
+                }
+                let mut d = warm();
+                assert_eq!(
+                    submit(&mut d, &[HEAD, &ras(unlisted, restricted)].concat()).err(),
+                    Some(Rav2dError::InvalidData)
+                );
+            }
+        }
+
+        #[test]
+        fn key_aliases_do_not_supply_a_replaced_import() {
+            for import in [true, false] {
+                let mut d = warm();
+                let mut replace = P.to_vec();
+                replace[5..7].copy_from_slice(&[0x0a, 0x03]); // order 1, refresh slot 0
+                picture(&mut d, &replace, 78);
+                let mut frame = ras(if import { IMPORT } else { EMPTY }, false);
+                if import {
+                    frame[4] = 0x87;
+                } else {
+                    frame[3] = 4;
+                } // order 2
+                let packet = [HEAD, &frame].concat();
+                if import {
+                    assert_eq!(submit(&mut d, &packet).err(), Some(Rav2dError::InvalidData));
+                } else {
+                    picture(&mut d, &packet, 113);
+                }
+            }
+        }
+
+        // AVM multi-layer sequence header, M0 pictures. Refresh flags are
+        // explicit, so LT and short-term slots can be tested independently.
+        const MULTI: &[u8] = &[
+            0x01, 0x08, 0x20, 0x04, 0x08, 0x08, 0x0a, 0x07, 0x92, 0xaf, 0xff, 0x8d, 0x22, 0x10,
+            0x40, 0x80, 0xff, 0xff, 0xcf, 0x30, 0, 0, 7, 0x37, 0x73, 0x51, 0xcd, 0x5f, 0x8d, 0xcf,
+            0xa9, 0x37, 0x32, 0xb4, 0x80,
+        ];
+
+        #[test]
+        fn explicit_refresh_must_replace_dependent_short_term_slots() {
+            let key = &[0x15, 0x10, 0xc2, 0x02, 0, 0x10, 0x11, 0x80, 0, 0];
+            let header = &[
+                0x18, 0x54, 0xc2, 0x01, 0x02, 0x10, 0x3f, 0xfc, 0xd0, 0x03, 0xc0, 0x18,
+            ];
+            for valid in [true, false] {
+                let mut d = decoder();
+                picture(&mut d, &[MULTI, key, &KEY[8..]].concat(), 71);
+                let mut frame = ras(header, false);
+                if !valid {
+                    frame[5] = 0x20; // refresh slot 4 instead of the short-term slot 3
+                }
+                let packet = [MULTI, &frame].concat();
+                if valid {
+                    picture(&mut d, &packet, 113);
+                } else {
+                    assert_eq!(submit(&mut d, &packet).err(), Some(Rav2dError::InvalidData));
+                }
+            }
+        }
+
+        #[test]
+        fn a_hidden_open_key_does_not_remove_other_ras_imports() {
+            // §7.3.9.1. Hidden CLK and OLK supply LT 0 and 1 in slots
+            // 3 and 4. The RAS reads 4 and refreshes 5. The next TU
+            // displays the CLK from slot 3, as in AVM 1.0.0.
+            let clk = &[0x15, 0x10, 0xc2, 0x04, 0, 8, 8, 0xc0, 0, 0];
+            let olk = &[
+                0x15, 0x14, 0xc2, 8, 0, 4, 2, 0x30, 0, 0, 0x13, 0xab, 0x52, 0xc7, 0x28, 0xab, 0x10,
+                0x52, 0xfd, 0xb1, 0x45, 0x80,
+            ];
+            let header = &[
+                0x19, 0x54, 0xc2, 4, 0x0c, 0x09, 1, 0x9f, 0xfe, 0x68, 1, 0xe0, 0x0c,
+            ];
+            let mut d = decoder();
+            picture(
+                &mut d,
+                &[MULTI, clk, &KEY[8..], olk, &ras(header, false)].concat(),
+                113,
+            );
+            picture(&mut d, &[1, 8, 4, 0x30, 0x84, 0x18, 0x14], 71);
+        }
+
+        #[test]
+        fn ras_requires_lt_signalling_and_an_unwrapped_order_hint() {
+            let mut head = HEAD.to_vec();
+            head[17] &= 0xf8; // long_term_frame_id_bits = 0, omit num_key_ref_frames
+            let header = &[0x16, 0x54, 0xe8, 0x11, 0xff, 0xe6, 0x80, 0x1e, 0x00, 0xc0];
+            assert_eq!(
+                submit(&mut decoder(), &[head, ras(header, false)].concat()).err(),
+                Some(Rav2dError::InvalidData)
+            );
+            for restricted in [false, true] {
+                let mut d = warm();
+                let mut anchor = P.to_vec();
+                anchor[4..6].copy_from_slice(&[0xfa, 0xd2]); // order 90
+                picture(&mut d, &anchor, 78);
+                let packet = [HEAD, &ras(EMPTY, restricted)].concat();
+                if restricted {
+                    picture(&mut d, &packet, 113);
+                } else {
+                    assert_eq!(submit(&mut d, &packet).err(), Some(Rav2dError::InvalidData));
+                }
+            }
+        }
+    }
+
     // AVM 1.0.0 64x64 key and switch. Signal an explicit map for the
     // successor and refresh only slot 1, leaving the key in slot 0.
     fn switched_key(restricted: bool) -> Decoder {

@@ -121,6 +121,11 @@ pub(super) fn begin(c: &mut DecoderContext, hdr: &FrameHeader, first: bool) {
         && !leading
         && let Some(window) = &mut c.open_key
     {
+        // §7.3.9.1: the RAS can import a CLK supplied before a hidden
+        // OLK in this TU. Preserve that slot at the next TU boundary.
+        if hdr.obu_type == Some(ObuType::Ras) {
+            window.long_term_ids |= hdr.long_term_ids;
+        }
         window.refreshed |= hdr.refresh_frame_flags;
         if hdr.show_immediate != 0 || hdr.show_implicit != 0 || hdr.show_existing_frame != 0 {
             window.limit = hdr.display_order_hint;
