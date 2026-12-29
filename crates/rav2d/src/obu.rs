@@ -2308,10 +2308,9 @@ fn parse_frame_hdr(
             hdr.gmv.m[i] = DEFAULT_WM_PARAMS;
         }
         if hdr.is_inter_or_switch() && seqhdr.global_motion && gb.get_bit() != 0 {
-            if hdr.n_ref_frames == 0 {
-                return Err(Rav2dError::InvalidData);
-            }
-            hdr.gmv.r#ref = if hdr.frame_type == FrameType::Switch {
+            // §5.18.9.1. With no references, ns(1) infers zero and
+            // selects the identity base, just as a switch does.
+            hdr.gmv.r#ref = if hdr.frame_type == FrameType::Switch || hdr.n_ref_frames == 0 {
                 hdr.n_ref_frames
             } else {
                 gb.get_uniform(hdr.n_ref_frames as u32 + 1) as u8
@@ -4742,6 +4741,53 @@ mod tests {
 
     fn default_refs() -> [RefState; crate::headers::NUM_REF_FRAMES] {
         std::array::from_fn(|_| RefState::default())
+    }
+
+    #[test]
+    fn empty_global_motion_lists_select_identity_without_a_predictor_bit() {
+        // AVM 1.0.0 sequence and two M1 frame headers. A switch signals
+        // zero references and the regular frame derives an empty list.
+        let sh = [
+            0x88, 0x0a, 0x00, 0xca, 0xbf, 0xfe, 0x21, 0xe6, 0x00, 0x00, 0x00, 0xe6, 0xee, 0x6a,
+            0x09, 0xab, 0xf1, 0xbf, 0xf5, 0x26, 0xe6, 0x56, 0x90,
+        ];
+        let seq = parse_seq_hdr(&mut GetBits::new(&sh), true).unwrap();
+        assert!(seq.global_motion);
+        for (kind, payload, end) in [
+            (
+                ObuType::TileGrp,
+                &[0xf8, 0x09, 0xf1, 0x9d, 0xc3, 0xc0, 0x0c, 0x80][..],
+                57,
+            ),
+            (
+                ObuType::Switch,
+                &[0xf8, 0x18, 0x01, 0xff, 0xe6, 0x80, 0x1e, 0x00, 0xc8][..],
+                69,
+            ),
+        ] {
+            let mut gb = GetBits::new(payload);
+            assert_eq!(gb.get_bit(), 1); // is_first_tile_group
+            let hdr = parse_frame_hdr(
+                &seq,
+                &default_refs(),
+                &Default::default(),
+                kind,
+                &mut gb,
+                (0, 1, 0),
+                None,
+            )
+            .unwrap();
+            assert_eq!(hdr.n_ref_frames, 0);
+            assert_eq!(hdr.gmv.r#ref, 0);
+            assert!(
+                hdr.gmv
+                    .m
+                    .iter()
+                    .all(|m| m.wm_type == WarpedMotionType::Identity)
+            );
+            assert_eq!(gb.pos(), end); // immediately after use_global_motion
+            assert!(!gb.has_error());
+        }
     }
 
     #[test]
