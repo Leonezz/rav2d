@@ -150,7 +150,12 @@ pub(super) fn immediate(c: &mut DecoderContext, pic: Picture, hdr: &FrameHeader)
 
 /// A redisplay uses a fresh display copy with the SEF's own grain. It
 /// never overwrites prediction slots, even when showing a key frame.
-pub(crate) fn redisplay(c: &mut DecoderContext, source: Arc<Picture>, hdr: &FrameHeader) {
+pub(crate) fn redisplay(
+    c: &mut DecoderContext,
+    source: Arc<Picture>,
+    hdr: &FrameHeader,
+    grain: Option<crate::headers::FilmGrainData>,
+) {
     begin(c, hdr, c.first_in_tu);
     if hdr.derive_sef_order_hint {
         mark_shown(c, &source);
@@ -167,11 +172,7 @@ pub(crate) fn redisplay(c: &mut DecoderContext, source: Arc<Picture>, hdr: &Fram
     out.existing_frame_idx = hdr.existing_frame_idx;
     out.obu_type = hdr.obu_type;
     out.refresh_frame_flags = 0;
-    copy.fgm = if hdr.film_grain.present != 0 {
-        c.fgm[hdr.film_grain.id as usize]
-    } else {
-        None
-    };
+    copy.fgm = grain;
     immediate(c, copy, hdr);
 }
 

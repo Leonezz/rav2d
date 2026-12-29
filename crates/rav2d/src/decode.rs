@@ -4388,9 +4388,10 @@ pub fn submit_frame(
     c: &mut crate::internal::DecoderContext,
     n_tc: i32,
     user_qm: Option<std::sync::Arc<crate::quantizer::UserMatrices>>,
+    grain: Option<crate::headers::FilmGrainData>,
 ) -> Result<(), ()> {
     let frame_hdr = c.frame_hdr.clone().ok_or(())?;
-    let shared = reconstruct_and_store(c, n_tc, user_qm, frame_hdr.clone(), c.first_in_tu)
+    let shared = reconstruct_and_store(c, n_tc, user_qm, grain, frame_hdr.clone(), c.first_in_tu)
         .map_err(|_| ())?;
 
     // Hand the reconstructed picture to the output path, but only if the
@@ -4429,6 +4430,7 @@ fn reconstruct_and_store(
     c: &mut crate::internal::DecoderContext,
     n_tc: i32,
     user_qm: Option<std::sync::Arc<crate::quantizer::UserMatrices>>,
+    grain: Option<crate::headers::FilmGrainData>,
     frame_hdr: std::sync::Arc<FrameHeader>,
     first_in_tu: bool,
 ) -> Result<std::sync::Arc<crate::picture::Picture>, crate::Rav2dError> {
@@ -4487,9 +4489,7 @@ fn reconstruct_and_store(
 
     // Attach the frame's film-grain synthesis params to the picture so the output
     // path can apply grain to a display copy (dav2d_submit_frame, decode.c:5498).
-    if frame_hdr.film_grain.present != 0 {
-        fc.cur_pic.fgm = c.fgm[frame_hdr.film_grain.id as usize];
-    }
+    fc.cur_pic.fgm = grain;
 
     let qcat = crate::cdf::cdf_thread_init_static_qcat(frame_hdr.quant.yac as u32) as usize;
 

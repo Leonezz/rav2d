@@ -329,8 +329,10 @@ pub fn parse_film_grain_data(gb: &mut GetBits, layout: PixelLayout) -> Result<Fi
         let scaling_bits = 5 + gb.get_bits(2) as i32;
         let mut base = 0u32;
         for i in 0..fgd.num_points[pl] as usize {
-            base += gb.get_bits(index_bits);
-            if base > 255 {
+            let delta = gb.get_bits(index_bits);
+            base += delta;
+            // §6.17.10.2: only the first point may have a zero increment.
+            if base > 255 || (i != 0 && delta == 0) {
                 return Err(Rav2dError::InvalidData);
             }
             fgd.points[pl][i][0] = base as u8;
@@ -2372,19 +2374,13 @@ pub fn parse_tile_hdr(hdr: &FrameHeader, tile: &mut crate::internal::TileGroup, 
     }
 }
 
-pub fn parse_fgm_hdr(
-    gb: &mut GetBits,
-    seq_layout: PixelLayout,
-) -> Result<[Option<FilmGrainData>; 8]> {
+fn parse_fgm_hdr(gb: &mut GetBits) -> Result<(PixelLayout, [Option<FilmGrainData>; 8])> {
     let mask = gb.get_bits(8) as u8;
     let layout_idx = gb.get_vlc();
-    if layout_idx > 3 {
+    if mask == 0 || layout_idx > 3 {
         return Err(Rav2dError::InvalidData);
     }
     let layout = LAYOUTS[layout_idx as usize];
-    if layout != seq_layout {
-        return Err(Rav2dError::InvalidData);
-    }
 
     let mut result: [Option<FilmGrainData>; 8] = Default::default();
     for idx in 0..8 {
@@ -2394,7 +2390,7 @@ pub fn parse_fgm_hdr(
         result[idx] = Some(parse_film_grain_data(gb, layout)?);
     }
 
-    Ok(result)
+    Ok((layout, result))
 }
 
 pub fn parse_cll(gb: &mut GetBits) -> ContentLightLevel {
@@ -3199,9 +3195,7 @@ pub fn parse_obus(
                 for i in 0..crate::headers::NUM_REF_FRAMES {
                     c.refs[i] = RefState::default();
                 }
-                for i in 0..8 {
-                    c.fgm[i] = None;
-                }
+                c.fgm = Default::default();
                 c.ci = None;
             }
             c.seq_hdr = Some(Arc::new(seq_hdr));
@@ -3367,14 +3361,16 @@ pub fn parse_obus(
         }
 
         Some(ObuType::Fgm) => {
-            let seqhdr = c.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?.clone();
-            let fgm = parse_fgm_hdr(&mut gb, seqhdr.layout)?;
-            for (i, entry) in fgm.into_iter().enumerate() {
-                if entry.is_some() {
-                    c.fgm[i] = entry;
-                }
+            if c.seq_hdr.is_none() || c.n_tiles != 0 {
+                return Err(Rav2dError::InvalidData);
             }
+            let (layout, updates) = parse_fgm_hdr(&mut gb)?;
             check_trailing_bits(&mut gb, c.strict_std_compliance)?;
+            c.fgm.stage(
+                updates,
+                layout,
+                (tlayer_id as u8, mlayer_id as u8, xlayer_id as u8),
+            )?;
         }
 
         Some(ObuType::ContentInterp) => {
@@ -3429,8 +3425,12 @@ pub fn parse_obus(
     }
 
     // post-processing: check if frame is ready to submit
-    if c.seq_hdr.is_some() && c.frame_hdr.is_some() {
-        let fh = c.frame_hdr.as_ref().unwrap().clone();
+    if let (Some(seq), Some(fh)) = (&c.seq_hdr, &c.frame_hdr) {
+        let fh = fh.clone();
+        // A derived SEF adopts the producer's M layer for output, but
+        // §6.17.10.1 checks grain against the SEF OBU's own layer.
+        let layers = (tlayer_id as u8, mlayer_id as u8, xlayer_id as u8);
+        let leading = fh.obu_type.is_some_and(ObuType::leading);
         if fh.show_existing_frame != 0 {
             let idx = fh.existing_frame_idx as usize;
             if c.refs[idx].p.frame_hdr.is_none() {
@@ -3442,7 +3442,9 @@ pub fn parse_obus(
                 Some(p) if p.has_data() => p.clone(),
                 _ => return Err(Rav2dError::InvalidData),
             };
-            crate::decode::output::redisplay(c, ref_pic, &fh);
+            let grain = c.fgm.select(seq, &fh, layers)?;
+            crate::decode::output::redisplay(c, ref_pic, &fh, grain);
+            c.fgm.commit(leading);
             c.frame_hdr = None;
         } else {
             let total_tiles = fh.tiling.t.cols as i32 * fh.tiling.t.rows as i32;
@@ -3452,12 +3454,13 @@ pub fn parse_obus(
                 if !frame_without_data && c.n_tile_data == 0 {
                     return Err(Rav2dError::InvalidData);
                 }
+                let grain = c.fgm.select(seq, &fh, layers)?;
                 // Run the single-threaded frame decode. A decode failure aborts
                 // parsing and surfaces to the caller, matching dav2d
                 // (`if ((res = dav2d_submit_frame(c)) < 0) return res;`,
                 // obu.c:2774).
                 if c.run_decode
-                    && crate::decode::submit_frame(c, c.n_tc.max(1) as i32, user_qm.cloned())
+                    && crate::decode::submit_frame(c, c.n_tc.max(1) as i32, user_qm.cloned(), grain)
                         .is_err()
                 {
                     if env_flag!("RAV2D_TRACE_ERR") {
@@ -3465,6 +3468,7 @@ pub fn parse_obus(
                     }
                     return Err(Rav2dError::InvalidData);
                 }
+                c.fgm.commit(leading);
                 c.discard_tile_groups();
             }
         }
@@ -4786,16 +4790,48 @@ mod tests {
         // 0b00000000_1_0000000 = [0x00, 0x80]
         let data = [0x00, 0x80];
         let mut gb = GetBits::new(&data);
-        let result = parse_fgm_hdr(&mut gb, PixelLayout::I420).unwrap();
-        assert!(result.iter().all(|x| x.is_none()));
+        assert!(parse_fgm_hdr(&mut gb).is_err());
     }
 
     #[test]
-    fn test_parse_fgm_hdr_layout_mismatch() {
-        // mask=0x01, layout vlc=0 (bit 1) → I420, but seq is I444
-        let data = [0x01, 0x80, 0x00, 0x00];
+    fn test_parse_fgm_hdr_uses_its_own_layout() {
+        let data = [0x20, 0x40, 0, 0x20];
         let mut gb = GetBits::new(&data);
-        assert!(parse_fgm_hdr(&mut gb, PixelLayout::I444).is_err());
+        let (layout, models) = parse_fgm_hdr(&mut gb).unwrap();
+        assert_eq!(layout, PixelLayout::I400);
+        assert!(models[5].is_some());
+    }
+
+    #[test]
+    fn film_grain_selection_checks_the_activating_obu_layers() {
+        let mut slots = crate::internal::FilmGrainModels::default();
+        let seq = SequenceHeader {
+            layout: PixelLayout::I400,
+            ..Default::default()
+        };
+        let mut sef = FrameHeader {
+            obu_type: Some(ObuType::LeadingSef),
+            ..Default::default()
+        };
+        sef.film_grain.present = 1;
+        sef.film_grain.id = 5;
+        let mut updates = [None; 8];
+        updates[5] = Some(FilmGrainData::default());
+        let source = (1, 1, 2);
+        slots.stage(updates, seq.layout, source).unwrap();
+        // The producer's derived M layer is 0. The SEF itself is in M=1.
+        assert!(slots.select(&seq, &sef, source).unwrap().is_some());
+        for layers in [(0, 1, 2), (1, 0, 2), (1, 1, 3)] {
+            assert!(slots.select(&seq, &sef, layers).is_err());
+        }
+        slots.commit(true);
+        assert!(slots.select(&seq, &sef, source).unwrap().is_some());
+        // §7.3.8.1 requires availability even if leading units were dropped.
+        sef.obu_type = Some(ObuType::Sef);
+        assert!(slots.select(&seq, &sef, source).is_err());
+        slots.stage(updates, seq.layout, source).unwrap();
+        slots.commit(false);
+        assert!(slots.select(&seq, &sef, source).unwrap().is_some());
     }
 
     #[test]
@@ -4805,7 +4841,7 @@ mod tests {
         // 0b00000001_00101_000 = [0x01, 0x28]
         let data = [0x01, 0x28, 0x00, 0x00];
         let mut gb = GetBits::new(&data);
-        assert!(parse_fgm_hdr(&mut gb, PixelLayout::I420).is_err());
+        assert!(parse_fgm_hdr(&mut gb).is_err());
     }
 
     fn make_decoder_ctx() -> DecoderContext {

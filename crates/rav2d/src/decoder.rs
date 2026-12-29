@@ -435,6 +435,7 @@ impl Decoder {
                 Err(_e) => {
                     self.ctx.discard_tile_groups();
                     self.ctx.coded_layers.discard_prefix();
+                    self.ctx.fgm.discard_prefix();
                     self.input.unref();
                     return Err(Rav2dError::InvalidData);
                 }
@@ -454,6 +455,7 @@ impl Decoder {
                 return Err(Rav2dError::Again);
             }
             self.drain = false;
+            self.ctx.fgm.discard_prefix();
             if self.ctx.n_tiles != 0 {
                 self.ctx.discard_tile_groups();
                 return Err(Rav2dError::InvalidData);
@@ -488,6 +490,7 @@ impl Decoder {
         self.ctx.frame_out.clear();
         self.ctx.first_in_tu = true;
         self.ctx.coded_layers = Default::default();
+        self.ctx.fgm = Default::default();
         self.ctx.open_key = None;
 
         self.ctx.discard_tile_groups();

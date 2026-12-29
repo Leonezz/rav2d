@@ -64,8 +64,15 @@ pub(crate) fn reconstruct(
     let mut layers = ctx.coded_layers;
     layers.observe(tlayer_id, mlayer_id)?;
     layers.activate(seq, false)?;
-    let picture =
-        reconstruct_and_store(ctx, 1, None, Arc::new(hdr), first_in_tu || ctx.first_in_tu)?;
+    let picture = reconstruct_and_store(
+        ctx,
+        1,
+        None,
+        None,
+        Arc::new(hdr),
+        first_in_tu || ctx.first_in_tu,
+    )?;
+    ctx.fgm.commit(false);
     ctx.coded_layers = layers;
     Ok(picture)
 }

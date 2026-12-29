@@ -395,7 +395,7 @@ pub struct DecoderContext {
     pub content_light: Option<ContentLightLevel>,
     pub mastering_display: Option<MasteringDisplay>,
     pub ci: Option<ContentInterpretation>,
-    pub fgm: [Option<FilmGrainData>; 8],
+    pub fgm: FilmGrainModels,
     /// The sequence header each multi-frame header names, by its id (dav2d
     /// a0c3271a keeps the whole header but reads nothing else from it).
     pub multi_frame_hdr_seq_ids: [Option<u8>; crate::obu::MAX_MFH_NUM],
@@ -447,6 +447,106 @@ impl DecoderContext {
         self.n_tile_data = 0;
         self.n_tiles = 0;
         self.tile_header = None;
+    }
+}
+
+/// AV2 §§6.13, 6.17.10.1, 7.3.8.8. A definition carries its own
+/// layout and layer IDs. Only the selected slot must match the picture.
+#[derive(Clone, Copy)]
+struct GrainModel {
+    layout: crate::headers::PixelLayout,
+    layers: (u8, u8, u8),
+    data: FilmGrainData,
+}
+
+#[derive(Default)]
+pub(crate) struct FilmGrainModels {
+    active: [Option<GrainModel>; 8],
+    prefix: [Option<GrainModel>; 8],
+    leading: u8,
+}
+
+impl FilmGrainModels {
+    pub fn stage(
+        &mut self,
+        updates: [Option<FilmGrainData>; 8],
+        layout: crate::headers::PixelLayout,
+        layers: (u8, u8, u8),
+    ) -> crate::error::Result<()> {
+        if self
+            .prefix
+            .iter()
+            .zip(&updates)
+            .any(|(old, new)| old.is_some() && new.is_some())
+        {
+            return Err(crate::Rav2dError::InvalidData);
+        }
+        for (slot, update) in self.prefix.iter_mut().zip(updates) {
+            if let Some(data) = update {
+                *slot = Some(GrainModel {
+                    layout,
+                    layers,
+                    data,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn select(
+        &self,
+        seq: &SequenceHeader,
+        header: &FrameHeader,
+        (t, m, x): (u8, u8, u8),
+    ) -> crate::error::Result<Option<FilmGrainData>> {
+        use crate::Rav2dError::InvalidData;
+        if header.film_grain.present == 0 {
+            return Ok(None);
+        }
+        let i = header.film_grain.id as usize;
+        let leading = header
+            .obu_type
+            .is_some_and(crate::headers::ObuType::leading);
+        let model = self.prefix[i]
+            .as_ref()
+            .or_else(|| {
+                self.active[i]
+                    .as_ref()
+                    .filter(|_| leading || self.leading & (1 << i) == 0)
+            })
+            .ok_or(InvalidData)?;
+        let (src_t, src_m, src_x) = model.layers;
+        let (allowed_t, allowed_m) = seq.reference_layers(t, m);
+        if model.layout != seq.layout
+            || src_x != x
+            || allowed_t & (1 << src_t) == 0
+            || allowed_m & (1 << src_m) == 0
+        {
+            return Err(InvalidData);
+        }
+        Ok(Some(model.data))
+    }
+
+    // Prefix changes take effect together after the complete frame.
+    // A leading-only definition cannot survive the first regular frame.
+    pub fn commit(&mut self, leading: bool) {
+        for (i, slot) in self.active.iter_mut().enumerate() {
+            if let Some(model) = self.prefix[i].take() {
+                *slot = Some(model);
+                if leading {
+                    self.leading |= 1 << i;
+                }
+            } else if !leading && self.leading & (1 << i) != 0 {
+                *slot = None;
+            }
+        }
+        if !leading {
+            self.leading = 0;
+        }
+    }
+
+    pub fn discard_prefix(&mut self) {
+        self.prefix.fill(None);
     }
 }
 

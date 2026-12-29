@@ -3447,6 +3447,86 @@ fn bit_exact_cropped_film_grain() {
     }
 }
 
+// The first coded picture in the 4:2:2 clip uses slot 0. Define an unused
+// monochrome model (slot 5), replace it on a later SEF, then reuse slot 0.
+// Visible-plane MD5s from AVM 1.0.0 avmdec --rawvideo with/without --skip-film-grain.
+#[test]
+fn film_grain_slots_are_bound_when_a_frame_or_sef_selects_them() {
+    use rav2d::{Data, Decoder, Rav2dError, Settings};
+
+    let clip = include_bytes!("data/grain-crop-422.obu");
+    let (prefix, model, key) = (&clip[..28], &clip[28..143], &clip[143..285]);
+    let mono = [5, 0x5c, 0x20, 0x40, 0, 0x20];
+    let mut fifth = model.to_vec();
+    fifth[2] = 1 << 5;
+    let mut repeated_point = fifth.clone();
+    repeated_point[7] = 1; // second Y increment = 0
+    let td = [1, 8];
+    // Show reference 0 with grain seed 0x1234, varying the model and hint.
+    let sef5 = [6, 0x30, 0xc0, 0x0e, 0x89, 0x1a, 0x40];
+    let sef6 = [6, 0x30, 0xc0, 0x0f, 0x09, 0x1a, 0x40];
+    let sef0 = [6, 0x30, 0xc0, 0x14, 0x09, 0x1a, 0x40];
+    let push = |dec: &mut Decoder, parts: &[&[u8]]| {
+        dec.send_data(Some(Data::wrap(parts.concat()))).unwrap();
+        dec.get_picture()
+    };
+    for (apply_grain, expected) in [
+        (false, "f4cc1d6233893d2578530db7022e4081"),
+        (true, "494ba92d3f3d40ecdb30dde66a951607"),
+    ] {
+        let mut dec = Decoder::open(&Settings {
+            apply_grain,
+            n_threads: 1,
+            strict_std_compliance: true,
+            ..Settings::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            push(&mut dec, &[prefix, &mono, model]),
+            Err(Rav2dError::Again)
+        ));
+        assert!(push(&mut dec, &[key]).unwrap().fgm.is_some());
+        // Duplicate slot, broken curve and missing slot 6 each invalidate
+        // the entire prefix. Slot 5 stays monochrome after every failure.
+        let invalid: &[&[&[u8]]] = &[
+            &[&td, &fifth, &fifth, &sef5],
+            &[&td, &repeated_point, &sef5],
+            &[&td, &fifth, &sef6],
+        ];
+        for bad in invalid {
+            assert!(matches!(push(&mut dec, bad), Err(Rav2dError::InvalidData)));
+            assert!(matches!(
+                push(&mut dec, &[&td, &sef5]),
+                Err(Rav2dError::InvalidData)
+            ));
+        }
+        let valid: &[&[&[u8]]] = &[&[&td, &fifth, &sef5], &[&td, &sef0]];
+        for parts in valid {
+            let pic = push(&mut dec, parts).unwrap();
+            assert_eq!(pic.frame_hdr.as_ref().unwrap().film_grain.seed, 0x1234);
+            let mut hash = Md5::new();
+            for (plane, (x, width)) in [(2, 29), (1, 15), (1, 15)].into_iter().enumerate() {
+                for row in pic.plane_rows_bytes(plane).skip(1).take(29) {
+                    hash.update(&row[x..x + width]);
+                }
+            }
+            assert_eq!(hash.finish(), expected);
+        }
+        // An unused trailing definition alone produces no output.
+        assert!(matches!(
+            push(&mut dec, &[&td, &mono]),
+            Err(Rav2dError::Again)
+        ));
+        dec.send_data(None).unwrap();
+        assert!(matches!(dec.get_picture(), Err(Rav2dError::Eof)));
+        dec.flush();
+        assert!(matches!(
+            push(&mut dec, &[prefix, key]),
+            Err(Rav2dError::InvalidData)
+        ));
+    }
+}
+
 // AVM 1.0.0 --sb-size=128 --cpu-used=9 --end-usage=q --qp=138
 // --lag-in-frames=0 --enable-tip=0, one input frame with --limit=2.
 // Plane p = 0, 1, 2 is constant 60 + 44*p, except for split-* where
