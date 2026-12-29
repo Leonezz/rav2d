@@ -23,7 +23,7 @@ pub(crate) fn reconstruct(
     (tlayer_id, mlayer_id, xlayer_id): (u8, u8, u8),
     first_in_tu: bool,
 ) -> Result<Arc<Picture>, Rav2dError> {
-    let seq = ctx.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
+    let seq = ctx.hls.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?;
     let source_slot = ctx
         .refs
         .get(usize::from(source))
@@ -61,7 +61,7 @@ pub(crate) fn reconstruct(
         return Err(Rav2dError::FrameTooLarge);
     }
 
-    let mut layers = ctx.coded_layers;
+    let mut layers = ctx.hls.coded_layers;
     layers.observe(tlayer_id, mlayer_id)?;
     layers.activate(seq, false)?;
     let picture = reconstruct_and_store(
@@ -73,11 +73,12 @@ pub(crate) fn reconstruct(
         first_in_tu || ctx.first_in_tu,
     )?;
     if first_in_tu {
-        ctx.fgm.begin_unit();
+        ctx.hls.fgm.begin_unit();
     }
-    ctx.fgm
+    ctx.hls
+        .fgm
         .commit(Some(ObuType::Bridge), ctx.strict_std_compliance);
-    ctx.coded_layers = layers;
+    ctx.hls.coded_layers = layers;
     Ok(picture)
 }
 

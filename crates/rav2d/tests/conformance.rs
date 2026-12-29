@@ -3606,6 +3606,90 @@ fn output_md5(parts: &[&[u8]], strict: bool) -> Result<String, rav2d::Rav2dError
 }
 
 #[test]
+fn cold_open_discards_leading_units_without_releasing_hidden_pictures() {
+    // AVM 1.0.0 --rawvideo started at the second TD. Its output when
+    // stopping at the end of the leading run is just the pending picture
+    // from the OLK's TU. Both streams also test sequential decoding below.
+    for (stream, start, regular) in [
+        (&include_bytes!("data/open-tip-sef.obu")[..], 76, 325),
+        (&include_bytes!("data/open-bridge.obu")[..], 75, 342),
+    ] {
+        let open = &stream[start..206];
+        let first = output_md5(&[&stream[start..regular]], true).unwrap();
+        assert_eq!(first, "dae57959e11bd7ce29c57f23e85d44b5");
+        let expected = output_md5(&[open, &stream[regular..]], true).unwrap();
+        assert_eq!(expected, "69424af6a1614ef784b3a9a4a7d41b68");
+        for strict in [true, false] {
+            assert_eq!(output_md5(&[&stream[start..]], strict).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn cold_open_discards_a_different_embedded_layer_only_in_the_same_extended_layer() {
+    use rav2d::Rav2dError::InvalidData;
+
+    // All leading pictures move to T1/M1. The SH allows both embedded
+    // layers and the payload is unchanged. AVM 1.0.0 returns the four
+    // ordinary pictures, exactly as for the single-layer stream.
+    let clip = include_bytes!("data/open-bridge.obu");
+    let td = &clip[75..77];
+    let sh = [
+        0x17, 4, 0x84, 4, 0x81, 0x32, 0xaf, 0xff, 0x85, 0x99, 0x80, 0, 0, 0x3e, 0xee, 0x69, 9,
+        0xab, 0xf3, 0xbb, 0xf8, 0xac, 0xad, 0x20,
+    ];
+    let decode = |x: u8, next: &[u8]| {
+        // The source uses one-byte record lengths and no OBU extensions.
+        let mut units = &clip[206..342];
+        let mut leading = Vec::new();
+        while let [len, rest @ ..] = units {
+            let (obu, tail) = rest.split_at(usize::from(*len));
+            if obu[0] == td[1] {
+                leading.extend_from_slice(td);
+            } else {
+                leading.extend_from_slice(&[len + 1, obu[0] | 0x81, 0x20 | x]);
+                leading.extend_from_slice(&obu[1..]);
+            }
+            units = tail;
+        }
+        output_md5(&[td, &sh, &clip[100..206], &leading, next], true)
+    };
+    assert_eq!(
+        decode(0, &clip[342..]).unwrap(),
+        "69424af6a1614ef784b3a9a4a7d41b68"
+    );
+    assert_eq!(decode(1, &clip[342..]), Err(InvalidData));
+    // A regular picture in the same TU cannot be discarded as leading.
+    assert_eq!(decode(0, &clip[344..]), Err(InvalidData));
+}
+
+#[test]
+fn cold_open_cannot_import_a_missing_long_term_reference() {
+    // Complete AVM 1.0.0 64x64 I420 TU from --enable-fwd-kf=1
+    // --sframe-type=1. The OLK requires LT0. Even when the caller
+    // drains here, its decoded pixels must not be returned.
+    let open = [
+        0x01, 0x08, 0x17, 0x04, 0x80, 0x0a, 0x00, 0x15, 0x7f, 0xfc, 0x1e, 0x60, 0x00, 0x00, 0x0e,
+        0x6e, 0xe6, 0x83, 0x9a, 0xbf, 0x3b, 0x9f, 0x52, 0x6e, 0x65, 0x69, 0x88, 0x01, 0x14, 0xec,
+        0x88, 0x80, 0x13, 0x88, 0xc0, 0x81, 0x04, 0xc6, 0xd4, 0x09, 0x18, 0x00, 0xc6, 0x58, 0xa2,
+        0x27, 0x83, 0x69, 0xf3, 0x25, 0xc5, 0x9a, 0x41, 0x25, 0x1e, 0xd1, 0xa7, 0xfe, 0x7e, 0x7a,
+        0x5c, 0x67, 0x47, 0x76, 0xbe, 0x77, 0xa8, 0x7d, 0x6e, 0x09, 0xbc, 0x8e, 0xa4, 0xc2, 0xbd,
+        0x3e, 0x6d, 0xd3, 0x75, 0xed, 0xb5, 0xd7, 0xa9, 0x77, 0x6c, 0xdf, 0x17, 0x23, 0x6d, 0x10,
+        0xd2, 0xd1, 0x98, 0x30, 0x98, 0x37, 0x08, 0x17, 0x5f, 0xa1, 0x20, 0x80, 0x82, 0x3c, 0x9a,
+        0xad, 0x6f, 0x64, 0xc5, 0x8f, 0x19, 0x9e, 0x1d, 0xd0, 0xcb, 0x71, 0xae, 0x5d, 0x38, 0x71,
+        0x49, 0xab, 0x5b, 0x13, 0x30, 0x40, 0x4c, 0x4b, 0x7a, 0xd9, 0x0d, 0x89, 0x31, 0x72, 0x20,
+        0xdb, 0xa7, 0x56, 0xd6, 0xe4, 0xb2, 0xb5, 0x00, 0x73, 0x06, 0x6e, 0xe9, 0x05, 0xd5, 0xe4,
+        0xe5, 0x34, 0x04, 0x51, 0xfa, 0x7e, 0x75, 0x53, 0xdc, 0x26, 0x77, 0xb1, 0x62, 0x01,
+    ];
+    for strict in [true, false] {
+        assert_eq!(
+            output_md5(&[&open], strict),
+            Err(rav2d::Rav2dError::InvalidData)
+        );
+    }
+}
+
+#[test]
 fn grain_access_distinguishes_open_leading_and_ras_units() {
     use rav2d::Rav2dError::InvalidData;
 

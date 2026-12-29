@@ -4437,7 +4437,7 @@ fn reconstruct_and_store(
     use crate::Rav2dError;
     use crate::headers::PixelLayout;
 
-    let seq_hdr = c.seq_hdr.clone().ok_or(Rav2dError::InvalidData)?;
+    let seq_hdr = c.hls.seq_hdr.clone().ok_or(Rav2dError::InvalidData)?;
 
     let mut fc = crate::internal::FrameContext {
         user_qm,

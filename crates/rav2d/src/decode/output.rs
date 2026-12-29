@@ -53,7 +53,12 @@ fn release_while(c: &mut DecoderContext, due: impl Fn(Position) -> bool) {
 }
 
 fn successive(c: &mut DecoderContext, (mut hint, mut layer): Position) {
-    let max_m = c.seq_hdr.as_ref().expect("active sequence").max_mlayer_id;
+    let max_m = c
+        .hls
+        .seq_hdr
+        .as_ref()
+        .expect("active sequence")
+        .max_mlayer_id;
     loop {
         if layer == max_m {
             hint += 1;
@@ -80,6 +85,7 @@ pub(super) fn before_refresh(c: &mut DecoderContext, index: usize) {
 /// Apply temporal-unit and switch boundaries to the old slot contents
 /// only after successful reconstruction. A failed frame cannot release them.
 pub(super) fn begin(c: &mut DecoderContext, hdr: &FrameHeader, first: bool) {
+    c.entry.commit(hdr, first);
     c.first_in_tu = false;
     let leading = hdr.obu_type.is_some_and(ObuType::leading);
     let closed = hdr.obu_type == Some(ObuType::ClosedLoopKf);
@@ -126,7 +132,8 @@ pub(super) fn begin(c: &mut DecoderContext, hdr: &FrameHeader, first: bool) {
     if hdr.restricted_prediction_switch {
         for i in 0..c.refs.len() {
             if c.refs[i].p.frame_hdr.as_ref().is_some_and(|source| {
-                c.seq_hdr
+                c.hls
+                    .seq_hdr
                     .as_ref()
                     .expect("active sequence")
                     .affected_by_switch(source.mlayer_id, hdr.mlayer_id)

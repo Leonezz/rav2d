@@ -896,6 +896,23 @@ impl SequenceHeader {
 }
 
 impl ObuType {
+    pub(crate) fn picture(self) -> bool {
+        matches!(
+            self,
+            Self::OpenLoopKf
+                | Self::ClosedLoopKf
+                | Self::LeadingTileGrp
+                | Self::TileGrp
+                | Self::Switch
+                | Self::LeadingSef
+                | Self::Sef
+                | Self::LeadingTip
+                | Self::Tip
+                | Self::Bridge
+                | Self::Ras
+        )
+    }
+
     pub(crate) fn leading(self) -> bool {
         matches!(
             self,

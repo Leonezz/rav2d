@@ -372,12 +372,68 @@ pub(crate) struct TileHeader {
     pub bits: u32,
 }
 
+/// The high-level syntax which may precede a frame. Bounded by the
+/// number of slots, even if each declaration arrives in its own packet.
+#[derive(Clone, Default)]
+pub(crate) struct Headers {
+    pub seq_hdr: Option<Arc<SequenceHeader>>,
+    pub coded_layers: CodedLayers,
+    pub content_light: Option<ContentLightLevel>,
+    pub mastering_display: Option<MasteringDisplay>,
+    pub ci: Option<ContentInterpretation>,
+    pub fgm: FilmGrainModels,
+    /// The sequence header each multi-frame header names, by its id (dav2d
+    /// a0c3271a keeps the whole header but reads nothing else from it).
+    pub multi_frame_hdr_seq_ids: [Option<u8>; crate::obu::MAX_MFH_NUM],
+}
+
+/// AV2 §§7.3.6, 7.4.4. Only an OLK at decoder entry skips leading
+/// units. A sequential OLK retains the preceding reference history.
+#[derive(Default)]
+pub(crate) enum Entry {
+    #[default]
+    Initial,
+    Sequential,
+    Open {
+        x: u8,
+        // Only when the next TU starts with HLS. Its first frame
+        // determines whether the declarations and errors apply.
+        prefix: crate::error::Result<Option<Box<Headers>>>,
+    },
+    Leading(u8),
+}
+
+impl Entry {
+    pub fn commit(&mut self, hdr: &FrameHeader, first: bool) {
+        match self {
+            Self::Initial if hdr.obu_type == Some(ObuType::OpenLoopKf) => {
+                *self = Self::Open {
+                    x: hdr.xlayer_id,
+                    prefix: Ok(None),
+                };
+            }
+            Self::Initial | Self::Open { .. } | Self::Leading(_) if first => {
+                *self = Self::Sequential;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn take_prefix(&mut self) -> crate::error::Result<Option<Box<Headers>>> {
+        match self {
+            Self::Open { prefix, .. } => std::mem::replace(prefix, Ok(None)),
+            _ => Ok(None),
+        }
+    }
+}
+
 pub struct DecoderContext {
     /// Picture allocator for reconstructed/output frames (dav2d
     /// `Dav2dPicAllocator`). Defaults to the built-in allocator; a custom one
     /// is installed via `Decoder::set_picture_allocator`.
     pub allocator: Arc<dyn crate::picture::PicAllocator>,
-    pub seq_hdr: Option<Arc<SequenceHeader>>,
+    pub hls: Headers,
+    pub entry: Entry,
     pub frame_hdr: Option<Arc<FrameHeader>>,
 
     pub tile: Vec<TileGroup>,
@@ -391,14 +447,6 @@ pub struct DecoderContext {
     pub dsp: Arc<[DSPContext; 3]>,
     pub pal_dsp: PalDSPContext,
     pub refmvs_dsp: RefmvsDSPContext,
-
-    pub content_light: Option<ContentLightLevel>,
-    pub mastering_display: Option<MasteringDisplay>,
-    pub ci: Option<ContentInterpretation>,
-    pub fgm: FilmGrainModels,
-    /// The sequence header each multi-frame header names, by its id (dav2d
-    /// a0c3271a keeps the whole header but reads nothing else from it).
-    pub multi_frame_hdr_seq_ids: [Option<u8>; crate::obu::MAX_MFH_NUM],
 
     pub apply_grain: bool,
     pub operating_point: i32,
@@ -427,7 +475,6 @@ pub struct DecoderContext {
     pub(crate) block_request: Option<crate::block_map::Request>,
 
     pub first_in_tu: bool,
-    pub(crate) coded_layers: CodedLayers,
     /// Reference and implicit output boundary of the open key.
     pub open_key: Option<OpenKey>,
     /// Taken by the first frame header in a projected input packet.
@@ -459,7 +506,7 @@ struct GrainModel {
     data: FilmGrainData,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct FilmGrainModels {
     active: [Option<GrainModel>; 8],
     prefix: [Option<GrainModel>; 8],

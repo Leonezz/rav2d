@@ -152,7 +152,10 @@ fn init_internal() {
 /// AV2 bitstream decoder.
 ///
 /// Feed compressed OBU data with [`send_data`](Self::send_data), then
-/// pull decoded frames with [`get_picture`](Self::get_picture).
+/// pull decoded frames with [`get_picture`](Self::get_picture). A decoder
+/// opened or flushed at an open-loop key skips the following leading
+/// temporal units (§7.4.4). Feed complete OBUs. Delimiters, high-level
+/// syntax and coded frames may arrive in separate packets.
 pub struct Decoder {
     logger: Logger,
     allocator: Arc<dyn PicAllocator>,
@@ -220,7 +223,8 @@ impl Decoder {
 
         let ctx = DecoderContext {
             allocator: allocator.clone(),
-            seq_hdr: None,
+            hls: Default::default(),
+            entry: Default::default(),
             frame_hdr: None,
             tile: Vec::new(),
             n_tile_data: 0,
@@ -231,11 +235,6 @@ impl Decoder {
             dsp: Arc::new(std::array::from_fn(|_| DSPContext::default())),
             pal_dsp: PalDSPContext::default(),
             refmvs_dsp: RefmvsDSPContext::default(),
-            content_light: None,
-            mastering_display: None,
-            ci: None,
-            fgm: Default::default(),
-            multi_frame_hdr_seq_ids: Default::default(),
             apply_grain: s.apply_grain,
             operating_point: s.operating_point as i32,
             operating_point_idc: 0,
@@ -251,7 +250,6 @@ impl Decoder {
             #[cfg(feature = "block-map")]
             block_request: None,
             first_in_tu: true,
-            coded_layers: Default::default(),
             open_key: None,
             order_context: None,
             n_tc,
@@ -283,10 +281,6 @@ impl Decoder {
         })
     }
 
-    /// Feed compressed data to the decoder. Pass `None` to signal end-of-stream.
-    ///
-    /// Returns `Err(Again)` if the decoder hasn't consumed previous data yet;
-    /// call `get_picture` to drain output before sending more.
     /// Install a custom picture allocator for reconstructed/output frames
     /// (dav2d's `Dav2dPicAllocator`). Call before decoding; the default
     /// built-in allocator is used otherwise. Useful for zero-copy output into a
@@ -322,6 +316,10 @@ impl Decoder {
         {
             return Err(Rav2dError::InvalidParam);
         }
+        if !first_in_tu && matches!(self.ctx.entry, crate::internal::Entry::Leading(_)) {
+            return Err(Rav2dError::InvalidData);
+        }
+        self.ctx.accept_prefix()?;
         let result = crate::decode::bridge::reconstruct(
             &mut self.ctx,
             source,
@@ -332,8 +330,8 @@ impl Decoder {
             first_in_tu,
         );
         if result.is_err() {
-            self.ctx.coded_layers.discard_prefix();
-            self.ctx.fgm.discard_prefix();
+            self.ctx.hls.coded_layers.discard_prefix();
+            self.ctx.hls.fgm.discard_prefix();
         }
         result
     }
@@ -354,6 +352,9 @@ impl Decoder {
         Ok(())
     }
 
+    /// Feed one or more complete OBUs. Pass `None` to signal end-of-stream.
+    /// Returns `Err(Again)` if earlier input still needs to be consumed.
+    /// Call [`Self::get_picture`] before sending more.
     pub fn send_data(&mut self, data: Option<Data>) -> Result<(), Rav2dError> {
         match data {
             None => {
@@ -438,9 +439,10 @@ impl Decoder {
                     }
                 }
                 Err(_e) => {
+                    let _ = self.ctx.entry.take_prefix();
                     self.ctx.discard_tile_groups();
-                    self.ctx.coded_layers.discard_prefix();
-                    self.ctx.fgm.discard_prefix();
+                    self.ctx.hls.coded_layers.discard_prefix();
+                    self.ctx.hls.fgm.discard_prefix();
                     self.input.unref();
                     return Err(Rav2dError::InvalidData);
                 }
@@ -460,7 +462,10 @@ impl Decoder {
                 return Err(Rav2dError::Again);
             }
             self.drain = false;
-            self.ctx.fgm.discard_prefix();
+            self.ctx.hls.fgm.discard_prefix();
+            // A malformed prefix can only be ignored if a leading
+            // frame has actually identified a unit to discard.
+            self.ctx.entry.take_prefix()?;
             if self.ctx.n_tiles != 0 {
                 self.ctx.discard_tile_groups();
                 return Err(Rav2dError::InvalidData);
@@ -494,12 +499,11 @@ impl Decoder {
         self.ctx.refs = Default::default();
         self.ctx.frame_out.clear();
         self.ctx.first_in_tu = true;
-        self.ctx.coded_layers = Default::default();
-        self.ctx.fgm = Default::default();
+        self.ctx.hls = Default::default();
+        self.ctx.entry = Default::default();
         self.ctx.open_key = None;
 
         self.ctx.discard_tile_groups();
-        self.ctx.seq_hdr = None;
 
         self.flush.store(false, Ordering::Release);
     }
@@ -714,6 +718,100 @@ mod tests {
         d.flush();
         assert!(d.input.is_empty());
         assert!(!d.drain);
+    }
+
+    #[test]
+    fn cold_open_classifies_prefixes_across_packets_and_resets_on_flush() {
+        use crate::headers::ObuType;
+        let stream = include_bytes!("../tests/data/open-tip-sef.obu");
+        let mut d = Decoder::open(&Settings {
+            n_threads: 1,
+            output_invisible_frames: true,
+            strict_std_compliance: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let send = |d: &mut Decoder, bytes: &[u8]| {
+            d.send_data(Some(Data::wrap(bytes.to_vec()))).unwrap();
+        };
+        let next = |d: &mut Decoder| {
+            #[cfg(feature = "block-map")]
+            {
+                d.get_picture_with_blocks(1 << 20).map(|(pic, map)| {
+                    map.unwrap();
+                    pic
+                })
+            }
+            #[cfg(not(feature = "block-map"))]
+            d.get_picture()
+        };
+        let no_picture = |d: &mut Decoder, bytes: &[u8]| {
+            send(d, bytes);
+            assert!(matches!(next(d), Err(Rav2dError::Again)));
+        };
+        let producer = |d: &mut Decoder, bytes: &[u8], kind| {
+            send(d, bytes);
+            let pic = next(d).unwrap();
+            assert_eq!(pic.frame_hdr.as_ref().unwrap().obu_type, Some(kind));
+            assert!(matches!(d.get_picture(), Err(Rav2dError::Again)));
+        };
+        let td = &stream[76..78];
+        let open = |d: &mut Decoder| {
+            no_picture(d, td);
+            no_picture(d, &stream[78..101]);
+            producer(d, &stream[101..196], ObuType::OpenLoopKf);
+            producer(d, &stream[196..206], ObuType::TileGrp);
+        };
+
+        open(&mut d);
+        let mfh = [2, 0x0c, 0xc0]; // MFH 1 refers to sequence header 0.
+        no_picture(&mut d, td);
+        no_picture(&mut d, &mfh);
+        no_picture(&mut d, &stream[208..225]);
+        no_picture(&mut d, &stream[225..253]);
+        assert_eq!(d.ctx.hls.multi_frame_hdr_seq_ids[1], None);
+        // Even a preceding HLS error cannot affect a discarded unit.
+        let invalid = [1, 0x5c]; // FGM header only
+        no_picture(&mut d, td);
+        no_picture(&mut d, &invalid);
+        no_picture(&mut d, &stream[255..325]);
+        no_picture(&mut d, td);
+        no_picture(&mut d, &mfh);
+        assert_eq!(d.ctx.hls.multi_frame_hdr_seq_ids[1], None);
+        producer(&mut d, &stream[327..348], ObuType::TileGrp);
+        assert_eq!(d.ctx.hls.multi_frame_hdr_seq_ids[1], Some(0));
+
+        d.flush();
+        open(&mut d);
+        no_picture(&mut d, td);
+        no_picture(&mut d, &invalid);
+        send(&mut d, &stream[327..348]);
+        assert!(matches!(d.get_picture(), Err(Rav2dError::InvalidData)));
+        // A failed first regular frame must not end the entry window.
+        no_picture(&mut d, &stream[206..325]);
+        producer(&mut d, &stream[325..348], ObuType::TileGrp);
+
+        d.flush();
+        open(&mut d);
+        no_picture(&mut d, td);
+        no_picture(&mut d, &invalid);
+        d.send_data(None).unwrap();
+        assert!(matches!(d.get_picture(), Err(Rav2dError::InvalidData)));
+
+        d.flush();
+        open(&mut d);
+        no_picture(&mut d, td);
+        no_picture(&mut d, &invalid);
+        d.flush();
+        send(&mut d, stream);
+        for _ in 0..4 {
+            d.get_picture().unwrap();
+        }
+        let first_leading = d.get_picture().unwrap();
+        assert_eq!(
+            first_leading.frame_hdr.as_ref().unwrap().obu_type,
+            Some(ObuType::LeadingTileGrp)
+        );
     }
 
     #[test]

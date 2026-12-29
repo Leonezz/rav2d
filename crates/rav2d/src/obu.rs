@@ -4,7 +4,7 @@ use crate::env::get_poc_diff;
 use crate::error::Rav2dError;
 use crate::getbits::GetBits;
 use crate::headers::*;
-use crate::internal::{DecoderContext, RefState, TileGroup};
+use crate::internal::{DecoderContext, Entry, Headers, RefState, TileGroup};
 use crate::intops::{iclip, imax, imin, ulog2};
 use crate::warpmv::resolve_divisor_32;
 
@@ -3092,13 +3092,177 @@ fn u32_to_obu_type(v: u32) -> Option<ObuType> {
     }
 }
 
+impl Headers {
+    /// Decode HLS once, either into the current context or a bounded
+    /// speculative copy for a TU whose first frame has not arrived.
+    fn receive(
+        &mut self,
+        obu_type: Option<ObuType>,
+        gb: &mut GetBits<'_>,
+        (tlayer_id, mlayer_id, xlayer_id): (u8, u8, u8),
+        strict: bool,
+    ) -> Result<bool> {
+        use crate::levels::ObuMetaType;
+        let mut changed = false;
+        match obu_type {
+            Some(ObuType::SeqHdr) => {
+                let seq_hdr = parse_seq_hdr(gb, strict)?;
+                changed = self.seq_hdr.as_ref().is_some_and(|old| **old != seq_hdr);
+                if changed {
+                    self.content_light = None;
+                    self.mastering_display = None;
+                    self.fgm = Default::default();
+                    self.fgm.begin_unit();
+                    self.ci = None;
+                }
+                self.seq_hdr = Some(Arc::new(seq_hdr));
+            }
+            Some(ObuType::Fgm) => {
+                if self.seq_hdr.is_none() {
+                    return Err(Rav2dError::InvalidData);
+                }
+                let (layout, updates) = parse_fgm_hdr(gb)?;
+                check_trailing_bits(gb, strict)?;
+                self.fgm
+                    .stage(updates, layout, (tlayer_id, mlayer_id, xlayer_id))?;
+            }
+
+            Some(ObuType::ContentInterp) => {
+                let mut ci = ContentInterpretation::default();
+                parse_ci_hdr(&mut ci, gb)?;
+                check_trailing_bits(gb, strict)?;
+                self.ci = Some(ci);
+            }
+
+            Some(ObuType::Metadata) => {
+                let meta_type = gb.get_uleb128();
+                if gb.has_error() {
+                    return Err(Rav2dError::InvalidData);
+                }
+                match meta_type {
+                    v if v == ObuMetaType::HdrCll as u32 => {
+                        let cll = parse_cll(gb);
+                        check_trailing_bits(gb, strict)?;
+                        self.content_light = Some(cll);
+                    }
+                    v if v == ObuMetaType::HdrMdcv as u32 => {
+                        let md = parse_mdcv(gb);
+                        check_trailing_bits(gb, strict)?;
+                        self.mastering_display = Some(md);
+                    }
+                    _ => {} // ignore unknown metadata
+                }
+            }
+
+            Some(ObuType::Padding) => {
+                // ignore
+            }
+
+            Some(ObuType::MultiFrameHdr) => {
+                // dav2d parse_multi_frame_hdr: only the ids are used; the size,
+                // deblock and segmentation fields that follow are not applied.
+                let seq_hdr_id = gb.get_vlc();
+                let id = gb.get_vlc() as usize + 1;
+                if gb.has_error() || id >= MAX_MFH_NUM || seq_hdr_id > u8::MAX as u32 {
+                    return Err(Rav2dError::InvalidData);
+                }
+                self.multi_frame_hdr_seq_ids[id] = Some(seq_hdr_id as u8);
+            }
+
+            _ => {
+                // unknown OBU type — ignore
+            }
+        }
+
+        Ok(changed)
+    }
+}
+
+impl DecoderContext {
+    fn change_sequence(&mut self) {
+        crate::decode::output::flush(self);
+        self.first_in_tu = true;
+        self.open_key = None;
+        self.frame_hdr = None;
+        self.refs = Default::default();
+    }
+
+    fn delimiter(&mut self) -> Result<()> {
+        if let Some(mut staged) = self.entry.take_prefix()? {
+            staged.fgm.delimiter()?;
+        }
+        if let Entry::Leading(x) = self.entry {
+            self.entry = Entry::Open {
+                x,
+                prefix: Ok(None),
+            };
+        }
+        self.hls.fgm.delimiter()?;
+        self.first_in_tu = true;
+        Ok(())
+    }
+
+    pub(crate) fn accept_prefix(&mut self) -> Result<()> {
+        if let Some(staged) = self.entry.take_prefix()? {
+            if self.hls.seq_hdr != staged.seq_hdr {
+                self.change_sequence();
+            }
+            self.hls = *staged;
+        }
+        Ok(())
+    }
+
+    // §7.3.6: all frames of a leading coded extended layer unit
+    // are leading. Its parameter updates are dropped with the pictures.
+    fn skip_at_open(
+        &mut self,
+        kind: Option<ObuType>,
+        ids: (u8, u8, u8),
+        gb: &mut GetBits<'_>,
+    ) -> Result<bool> {
+        let picture = kind.is_some_and(ObuType::picture);
+        match &mut self.entry {
+            Entry::Initial | Entry::Sequential => return Ok(false),
+            Entry::Leading(x) => {
+                if picture && (ids.2 != *x || !kind.is_some_and(ObuType::leading)) {
+                    return Err(Rav2dError::InvalidData);
+                }
+            }
+            Entry::Open { x, .. } if kind.is_some_and(ObuType::leading) => {
+                if *x != ids.2 {
+                    return Err(Rav2dError::InvalidData);
+                }
+                self.entry = Entry::Leading(*x);
+            }
+            Entry::Open { .. } if picture => {
+                self.accept_prefix()?;
+                return Ok(false);
+            }
+            Entry::Open { prefix, .. } => {
+                // A global or local prefix may be split across packets.
+                // Defer syntax errors too, but always validate framing.
+                if let Ok(slot) = prefix {
+                    let staged = slot.get_or_insert_with(|| Box::new(self.hls.clone()));
+                    if ids.2 != GLOBAL_XLAYER_ID as u8 {
+                        staged.coded_layers.observe(ids.0, ids.1)?;
+                    }
+                    if let Err(error) = staged.receive(kind, gb, ids, self.strict_std_compliance) {
+                        *prefix = Err(error);
+                    }
+                }
+                return Ok(true);
+            }
+        }
+        self.order_context = None;
+        Ok(true)
+    }
+}
+
 pub fn parse_obus(
     c: &mut DecoderContext,
     data: &[u8],
     user_qm: Option<&Arc<crate::quantizer::UserMatrices>>,
 ) -> Result<usize> {
-    use crate::levels::ObuMetaType;
-
     let mut hdr_gb = GetBits::new(data);
 
     let len = hdr_gb.get_uleb128() as usize;
@@ -3164,65 +3328,44 @@ pub fn parse_obus(
         return Ok(total_consumed);
     }
 
+    let ids = (tlayer_id as u8, mlayer_id as u8, xlayer_id as u8);
+    if obu_type == Some(ObuType::Td) {
+        c.delimiter()?;
+        return Ok(total_consumed);
+    }
+    if c.first_in_tu && c.n_tiles == 0 {
+        if c.skip_at_open(obu_type, ids, &mut gb)? {
+            return Ok(total_consumed);
+        }
+    } else if matches!(c.entry, Entry::Open { .. }) && obu_type.is_some_and(ObuType::leading) {
+        // A leading frame cannot share the OLK or an unfinished regular TU.
+        return Err(Rav2dError::InvalidData);
+    }
+    if c.n_tiles != 0 && obu_type == Some(ObuType::Fgm) {
+        return Err(Rav2dError::InvalidData);
+    }
+
     // Stage this OBU's ID until validation succeeds. A leading prefix
     // cannot yet tell us whether the old layer set still counts.
-    let mut layers = c.coded_layers;
+    let mut layers = c.hls.coded_layers;
     if !global {
         layers.observe(tlayer_id as u8, mlayer_id as u8)?;
         if !c.first_in_tu
             && obu_type != Some(ObuType::SeqHdr)
-            && let Some(seq) = &c.seq_hdr
+            && let Some(seq) = &c.hls.seq_hdr
         {
             layers.activate(seq, false)?;
         }
     }
 
     match obu_type {
-        Some(ObuType::SeqHdr) => {
-            let seq_hdr = parse_seq_hdr(&mut gb, c.strict_std_compliance)?;
-
-            c.operating_point_idc = 0;
-            let spatial_mask = c.operating_point_idc >> 8;
-            c.max_spatial_id = if spatial_mask != 0 {
-                ulog2(spatial_mask)
-            } else {
-                0
-            };
-
-            if c.seq_hdr.is_none() {
-                c.frame_hdr = None;
-            } else if c.seq_hdr.as_ref().is_none_or(|old| **old != seq_hdr) {
-                crate::decode::output::flush(c);
-                c.first_in_tu = true;
-                c.open_key = None;
-                c.frame_hdr = None;
-                c.content_light = None;
-                c.mastering_display = None;
-                for i in 0..crate::headers::NUM_REF_FRAMES {
-                    c.refs[i] = RefState::default();
-                }
-                c.fgm = Default::default();
-                c.fgm.begin_unit();
-                c.ci = None;
-            }
-            c.seq_hdr = Some(Arc::new(seq_hdr));
-        }
-
-        Some(
-            ObuType::OpenLoopKf
-            | ObuType::ClosedLoopKf
-            | ObuType::LeadingTileGrp
-            | ObuType::TileGrp
-            | ObuType::Switch
-            | ObuType::LeadingSef
-            | ObuType::Sef
-            | ObuType::LeadingTip
-            | ObuType::Tip
-            | ObuType::Bridge
-            | ObuType::Ras,
-        ) => {
-            let obu_type = obu_type.unwrap();
-            let seqhdr = c.seq_hdr.as_ref().ok_or(Rav2dError::InvalidData)?.clone();
+        Some(obu_type) if obu_type.picture() => {
+            let seqhdr = c
+                .hls
+                .seq_hdr
+                .as_ref()
+                .ok_or(Rav2dError::InvalidData)?
+                .clone();
             if c.first_in_tu {
                 layers.activate(&seqhdr, obu_type == ObuType::ClosedLoopKf)?;
             }
@@ -3257,12 +3400,21 @@ pub fn parse_obus(
                 let hdr = parse_frame_hdr(
                     &seqhdr,
                     &c.refs,
-                    &c.multi_frame_hdr_seq_ids,
+                    &c.hls.multi_frame_hdr_seq_ids,
                     obu_type,
                     &mut gb,
                     (tlayer_id as u8, mlayer_id as u8, xlayer_id as u8),
                     access,
                 )?;
+                // §7.4.4: a standalone OLK cannot supply long-term
+                // references from an earlier coded video sequence.
+                if obu_type == ObuType::OpenLoopKf
+                    && hdr.long_term_ids != 0
+                    && (matches!(c.entry, Entry::Initial)
+                        || (!c.first_in_tu && matches!(c.entry, Entry::Open { .. })))
+                {
+                    return Err(Rav2dError::InvalidData);
+                }
                 c.frame_hdr = Some(Arc::new(hdr));
                 c.tile.clear();
                 c.n_tile_data = 0;
@@ -3367,73 +3519,18 @@ pub fn parse_obus(
             }
         }
 
-        Some(ObuType::Fgm) => {
-            if c.seq_hdr.is_none() || c.n_tiles != 0 {
-                return Err(Rav2dError::InvalidData);
-            }
-            let (layout, updates) = parse_fgm_hdr(&mut gb)?;
-            check_trailing_bits(&mut gb, c.strict_std_compliance)?;
-            c.fgm.stage(
-                updates,
-                layout,
-                (tlayer_id as u8, mlayer_id as u8, xlayer_id as u8),
-            )?;
-        }
-
-        Some(ObuType::ContentInterp) => {
-            let mut ci = ContentInterpretation::default();
-            parse_ci_hdr(&mut ci, &mut gb)?;
-            check_trailing_bits(&mut gb, c.strict_std_compliance)?;
-            c.ci = Some(ci);
-        }
-
-        Some(ObuType::Metadata) => {
-            let meta_type = gb.get_uleb128();
-            if gb.has_error() {
-                return Err(Rav2dError::InvalidData);
-            }
-            match meta_type {
-                v if v == ObuMetaType::HdrCll as u32 => {
-                    let cll = parse_cll(&mut gb);
-                    check_trailing_bits(&mut gb, c.strict_std_compliance)?;
-                    c.content_light = Some(cll);
-                }
-                v if v == ObuMetaType::HdrMdcv as u32 => {
-                    let md = parse_mdcv(&mut gb);
-                    check_trailing_bits(&mut gb, c.strict_std_compliance)?;
-                    c.mastering_display = Some(md);
-                }
-                _ => {} // ignore unknown metadata
-            }
-        }
-
-        Some(ObuType::Td) => {
-            c.fgm.delimiter()?;
-            c.first_in_tu = true;
-        }
-
-        Some(ObuType::Padding) => {
-            // ignore
-        }
-
-        Some(ObuType::MultiFrameHdr) => {
-            // dav2d parse_multi_frame_hdr: only the ids are used; the size,
-            // deblock and segmentation fields that follow are not applied.
-            let seq_hdr_id = gb.get_vlc();
-            let id = gb.get_vlc() as usize + 1;
-            if gb.has_error() || id >= MAX_MFH_NUM || seq_hdr_id > u8::MAX as u32 {
-                return Err(Rav2dError::InvalidData);
-            }
-            c.multi_frame_hdr_seq_ids[id] = Some(seq_hdr_id as u8);
-        }
-
         _ => {
-            // unknown OBU type — ignore
+            let changed = c
+                .hls
+                .receive(obu_type, &mut gb, ids, c.strict_std_compliance)?;
+            if changed {
+                c.change_sequence();
+            }
         }
     }
 
     // post-processing: check if frame is ready to submit
-    if let (Some(seq), Some(fh)) = (&c.seq_hdr, &c.frame_hdr) {
+    if let (Some(seq), Some(fh)) = (&c.hls.seq_hdr, &c.frame_hdr) {
         let fh = fh.clone();
         // A derived SEF adopts the producer's M layer for output, but
         // §6.17.10.1 checks grain against the SEF OBU's own layer.
@@ -3449,9 +3546,12 @@ pub fn parse_obus(
                 Some(p) if p.has_data() => p.clone(),
                 _ => return Err(Rav2dError::InvalidData),
             };
-            let grain = c.fgm.select(seq, &fh, layers, c.strict_std_compliance)?;
+            let grain = c
+                .hls
+                .fgm
+                .select(seq, &fh, layers, c.strict_std_compliance)?;
             crate::decode::output::redisplay(c, ref_pic, &fh, grain);
-            c.fgm.commit(fh.obu_type, c.strict_std_compliance);
+            c.hls.fgm.commit(fh.obu_type, c.strict_std_compliance);
             c.frame_hdr = None;
         } else {
             let total_tiles = fh.tiling.t.cols as i32 * fh.tiling.t.rows as i32;
@@ -3461,7 +3561,10 @@ pub fn parse_obus(
                 if !frame_without_data && c.n_tile_data == 0 {
                     return Err(Rav2dError::InvalidData);
                 }
-                let grain = c.fgm.select(seq, &fh, layers, c.strict_std_compliance)?;
+                let grain = c
+                    .hls
+                    .fgm
+                    .select(seq, &fh, layers, c.strict_std_compliance)?;
                 // Run the single-threaded frame decode. A decode failure aborts
                 // parsing and surfaces to the caller, matching dav2d
                 // (`if ((res = dav2d_submit_frame(c)) < 0) return res;`,
@@ -3475,7 +3578,11 @@ pub fn parse_obus(
                     }
                     return Err(Rav2dError::InvalidData);
                 }
-                c.fgm.commit(fh.obu_type, c.strict_std_compliance);
+                if !c.run_decode {
+                    c.entry.commit(&fh, c.first_in_tu);
+                    c.first_in_tu = false;
+                }
+                c.hls.fgm.commit(fh.obu_type, c.strict_std_compliance);
                 c.discard_tile_groups();
             }
         }
@@ -3484,7 +3591,7 @@ pub fn parse_obus(
     // Continuation headers must repeat the same layer IDs. Commit the
     // picture's ID only once its last tile has been accepted.
     if c.frame_hdr.is_none() {
-        c.coded_layers = layers;
+        c.hls.coded_layers = layers;
     }
     Ok(total_consumed)
 }
@@ -4855,7 +4962,8 @@ mod tests {
         use crate::dsp::{DSPContext, PalDSPContext, RefmvsDSPContext};
         DecoderContext {
             allocator: std::sync::Arc::new(crate::picture::DefaultPicAllocator::new()),
-            seq_hdr: None,
+            hls: Default::default(),
+            entry: Default::default(),
             frame_hdr: None,
             tile: Vec::new(),
             n_tile_data: 0,
@@ -4866,11 +4974,6 @@ mod tests {
             dsp: Arc::new(std::array::from_fn(|_| DSPContext::default())),
             pal_dsp: PalDSPContext::default(),
             refmvs_dsp: RefmvsDSPContext::default(),
-            content_light: None,
-            mastering_display: None,
-            ci: None,
-            fgm: Default::default(),
-            multi_frame_hdr_seq_ids: Default::default(),
             apply_grain: false,
             operating_point: 0,
             operating_point_idc: 0,
@@ -4886,7 +4989,6 @@ mod tests {
             #[cfg(feature = "block-map")]
             block_request: None,
             first_in_tu: true,
-            coded_layers: Default::default(),
             open_key: None,
             order_context: None,
             n_tc: 1,
@@ -4948,7 +5050,7 @@ mod tests {
             match parse_obus(&mut c, &data[offset..], None) {
                 Ok(consumed) => {
                     assert!(consumed > 0);
-                    if c.seq_hdr.is_some() {
+                    if c.hls.seq_hdr.is_some() {
                         parsed_seq = true;
                     }
                     offset += consumed;
@@ -4957,7 +5059,7 @@ mod tests {
             }
         }
         assert!(parsed_seq, "Should have parsed a sequence header");
-        let seq = c.seq_hdr.unwrap();
+        let seq = c.hls.seq_hdr.unwrap();
         assert_eq!(seq.max_width, 352);
         assert_eq!(seq.max_height, 288);
     }
@@ -5040,8 +5142,8 @@ mod tests {
                 Err(_) => break,
             }
         }
-        let dims = c.seq_hdr.as_ref().map(|s| (s.max_width, s.max_height));
-        (c.seq_hdr.is_some(), dims)
+        let dims = c.hls.seq_hdr.as_ref().map(|s| (s.max_width, s.max_height));
+        (c.hls.seq_hdr.is_some(), dims)
     }
 
     #[test]
