@@ -700,6 +700,123 @@ fn compound_global_wedge_requires_two_warps_and_no_residual() {
 }
 
 #[test]
+fn affine_difference_masks_require_the_observed_luma_pair() {
+    // AVM 1.0.0, rotating I420. Reuse the byte-identical prefixes of the
+    // wedge vectors. The new tails end at the third picture (order hint 2).
+    let local = [
+        &include_bytes!("data/local-compound-wedge.obu")[..299],
+        include_bytes!("data/local-compound-difference-tail.obu"),
+    ]
+    .concat();
+    let global = [
+        &include_bytes!("data/global-compound-wedge.obu")[..4629],
+        include_bytes!("data/global-compound-difference-tail.obu"),
+    ]
+    .concat();
+    // As in mixed_global_wedge, replace one of [73,108) and [108,143)
+    // by is_global=0 in record 6. The original 133 tile bytes do not change.
+    let mixed = |tail: [u8; 5]| {
+        let mut data = global.clone();
+        let start = 4629;
+        assert_eq!(&data[start..start + 2], &[0x95, 1]);
+        data[start] = 0x91;
+        data.splice(start + 9..start + 18, tail);
+        data
+    };
+    // Cb, source-order Q4, four luma weights after inversion, AVM value.
+    // The first mask rounds 25.5 to 26. Inverting after rounding gives 25.
+    let mut previous = None;
+    for (data, translation, x, y, q4, mask, value) in [
+        (&local, None, 0, 17, [1760, 1758], [26, 26, 25, 25], 110),
+        (&global, None, 17, 16, [2439, 2320], [38, 38, 38, 39], 149),
+        (
+            &mixed([0xb3, 0xf6, 0x5d, 0x5e, 0xd0]),
+            Some(0),
+            17,
+            16,
+            [2144, 2320],
+            [39, 39, 39, 38],
+            138,
+        ),
+        (
+            &mixed([0xe7, 0xec, 0xfb, 0x9d, 0x70]),
+            Some(1),
+            17,
+            16,
+            [2439, 2272],
+            [39, 38, 39, 38],
+            148,
+        ),
+    ] {
+        let mut d = decoder(data, 1, true);
+        let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
+        let (pic, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+        let map = map.unwrap();
+        let prepare = |pl, x, y| {
+            let pictures = &refs;
+            let read =
+                |i: usize| move |tap: SampleTap| read_sample(&pictures[i], pl, tap.at.0, tap.at.1);
+            if let Some(i) = translation {
+                let (_, t, w) = map.mixed_affine_at(pl, x, y).unwrap();
+                assert_eq!(t.ref_list(), Some(i as u8));
+                assert_eq!(w.ref_list(), Some(1 - i as u8));
+                assert!(t.mask_luma_points().eq(w.mask_luma_points()));
+                let inputs = [0, 1].map(|j| {
+                    if i == j {
+                        t.prepare(read(j))
+                    } else {
+                        w.prepare(read(j))
+                    }
+                    .unwrap()
+                });
+                (w.mask_luma_points(), inputs)
+            } else {
+                let (_, plans) = map.compound_affine_at(pl, x, y).unwrap();
+                assert!(plans[0].mask_luma_points().eq(plans[1].mask_luma_points()));
+                (
+                    plans[0].mask_luma_points(),
+                    [0, 1].map(|i| plans[i].prepare(read(i)).unwrap()),
+                )
+            }
+        };
+        let (points, [a, b]) = prepare(1, x, y);
+        let inverted = mask[0] < 32;
+        let weights = |first| {
+            [first, 64 - first].map(|weight| CompoundBlend::DifferenceMask { weight, inverted })
+        };
+        let positions = [
+            (2 * x, 2 * y),
+            (2 * x + 1, 2 * y),
+            (2 * x, 2 * y + 1),
+            (2 * x + 1, 2 * y + 1),
+        ];
+        assert!(points.eq(positions));
+        let pairs = positions.map(|(u, v)| {
+            let (more, pair) = prepare(0, u, v);
+            assert_eq!(more.len(), 0);
+            pair
+        });
+        for ([l, r], first) in pairs.into_iter().zip(mask) {
+            let result = l.combine(r).unwrap();
+            assert_eq!(result.inputs, weights(first));
+        }
+        assert_eq!([a.interpolated(), b.interpolated()], q4);
+        assert!(a.combine(b).is_none());
+        assert!(a.combine_with_luma(b, &pairs[1..]).is_none());
+        let result = a.combine_with_luma(b, &pairs).unwrap();
+        assert_eq!(result.value, value);
+        assert_eq!(result.inputs, weights((mask.iter().sum::<u8>() + 2) / 4));
+        assert_eq!(read_sample(&pic, 1, x, y), Some(value));
+        if !inverted {
+            // Same slots, sign, depth and coordinates, different dispatch.
+            if let Some(wrong) = previous.replace(pairs) {
+                assert!(a.combine_with_luma(b, &wrong).is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn mixed_global_wedge_preserves_order_and_rejects_residuals() {
     // In record 6 replace GM bits [73,108) or [108,143) by is_global=0,
     // including the length field in the coordinates. The tile starts at

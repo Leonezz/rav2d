@@ -12332,7 +12332,8 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         && refs[0] != refs[1]
         && warp_use == [true; 2];
     #[cfg(feature = "block-map")]
-    let wedge = comp_type == crate::levels::CompInterType::Wedge as u8;
+    let explicit_mask = comp_type == crate::levels::CompInterType::Wedge as u8
+        || comp_type == crate::levels::CompInterType::Seg as u8;
     #[cfg(feature = "block-map")]
     let trace_warp = recon.coef_source != CoefSource::Consume
         && !is_opfl
@@ -12340,15 +12341,14 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             || (inter_mode == CompInterPredMode::GlobalMvGlobalMv as u8
                 && motion_mode == MotionMode::Translation as u8
                 && warp_use.contains(&true)))
-        && (comp_type == crate::levels::CompInterType::Avg as u8 || wedge)
+        && (comp_type == crate::levels::CompInterType::Avg as u8 || explicit_mask)
         && cwp_idx == i32::from(CWP_EQUAL)
         && recon
             .capture
             .as_mut()
             .is_some_and(|(capture, _)| capture.warp_pair(warp_use));
     #[cfg(feature = "block-map")]
-    let trace_masked =
-        trace_translation && (wedge || comp_type == crate::levels::CompInterType::Seg as u8);
+    let trace_masked = trace_translation && explicit_mask;
     #[cfg(feature = "block-map")]
     let trace_compound = trace_translation
         && comp_type == crate::levels::CompInterType::Avg as u8
@@ -12564,9 +12564,9 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             }
         }
 
-        // The same fixed wedge applies to both MC inputs regardless of kernel.
+        // Both explicit masks consume the unrefined pair in reference order.
         #[cfg(feature = "block-map")]
-        if (trace_masked || (warp_pair && wedge))
+        if (trace_masked || (warp_pair && explicit_mask))
             && let Some((capture, _)) = &mut recon.capture
             && refp.iter().all(|p| p.data[0].is_some())
         {

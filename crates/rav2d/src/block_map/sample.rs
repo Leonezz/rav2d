@@ -1,6 +1,6 @@
 //! Per-sample evidence for translational prediction (§§7.13.3.16–18).
 
-use super::{Block, BlockMap, BlockReference, FilterMode, Prediction, Translation};
+use super::{AffineSource, Block, BlockMap, BlockReference, FilterMode, Prediction, Translation};
 use crate::decode::{self, CWP_EQUAL, CWP_WEIGHTING_FACTOR, emulated_axis};
 use crate::headers::{NUM_REF_FRAMES, REFS_PER_FRAME};
 use crate::mc;
@@ -103,6 +103,7 @@ enum BlendPlan {
     DifferenceMask {
         inverted: bool,
         plane: MaskPlane,
+        warp: Option<WarpPair>,
     },
     WedgeMask {
         index: u8,
@@ -124,8 +125,35 @@ enum MaskPlane {
     Cr420,
 }
 
+/// Coded luma coordinates for one chroma difference mask, in row-major
+/// order. A plane requires zero, one, two or four positions (§7.13.3.30).
+#[derive(Clone, Debug, Default)]
+pub struct MaskLumaPoints {
+    origin: [u32; 2],
+    width: u32,
+    indices: std::ops::Range<u32>,
+}
+
+impl Iterator for MaskLumaPoints {
+    type Item = (u32, u32);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let i = self.indices.next()?;
+        Some((
+            self.origin[0] + i % self.width,
+            self.origin[1] + i / self.width,
+        ))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.indices.size_hint()
+    }
+}
+
+impl ExactSizeIterator for MaskLumaPoints {}
+
 impl BlendPlan {
-    fn wedge(
+    fn masked(
         block: &Block,
         plane: usize,
         point: [u32; 2],
@@ -133,6 +161,22 @@ impl BlendPlan {
         warp: Option<WarpPair>,
     ) -> Option<Self> {
         let code = block.blend_parameter;
+        if block.difference_mask() {
+            return Some(Self::DifferenceMask {
+                inverted: code != 0,
+                warp,
+                plane: match (plane, sub) {
+                    (0, [0, 0]) => MaskPlane::Luma,
+                    (1, [0, 0]) => MaskPlane::Cb444,
+                    (2, [0, 0]) => MaskPlane::Cr444,
+                    (1, [1, 0]) => MaskPlane::Cb422,
+                    (2, [1, 0]) => MaskPlane::Cr422,
+                    (1, [1, 1]) => MaskPlane::Cb420,
+                    (2, [1, 1]) => MaskPlane::Cr420,
+                    _ => return None,
+                },
+            });
+        }
         let index = code.unsigned_abs().checked_sub(super::WEDGE_BIAS)?;
         let local = [
             point[0].checked_sub(block.x >> sub[0])?,
@@ -163,10 +207,14 @@ impl BlendPlan {
         }
     }
 
-    fn mask_points(self, at: [u16; 2]) -> impl ExactSizeIterator<Item = (u32, u32)> {
+    fn mask_points(self, at: [u16; 2]) -> MaskLumaPoints {
         let [x, y] = at.map(u32::from);
         let [w, h] = self.mask_size();
-        (0..w * h).map(move |i| (x * w + i % w, y * h + i / w))
+        MaskLumaPoints {
+            origin: [x * w, y * h],
+            width: w,
+            indices: 0..w * h,
+        }
     }
 }
 
@@ -212,22 +260,33 @@ fn source_key(reference: BlockReference) -> Option<u8> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WarpPair {
     sources: [u8; 2],
-    mixed: Option<MixedPair>,
+    binding: Option<WarpBinding>,
 }
 
 // The transform, actual translation and their grids must agree even when
 // two different predictions use the same ranked references and DPB slots.
 // This is per-query state, never retained in the leaf or the frame map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MixedPair {
-    matrix: [i32; 6],
-    translation: Translation,
-    filter: FilterMode,
-    warp_list: u8,
+struct WarpBinding {
+    models: WarpModels,
     subsampling: [u8; 2],
     block: [u32; 4],
     current: [u32; 2],
     references: [[u32; 2]; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarpModels {
+    Warps {
+        sources: [AffineSource; 2],
+        matrices: [[i32; 6]; 2],
+    },
+    Mixed {
+        matrix: [i32; 6],
+        translation: Translation,
+        filter: FilterMode,
+        warp_list: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,7 +308,7 @@ impl WarpInput {
         let [a, b] = block.references;
         let pair = WarpPair {
             sources: [source_key(a?)?, source_key(b?)?],
-            mixed: None,
+            binding: None,
         };
         let blend = if block.blend_parameter == super::WARP_AVERAGE {
             BlendPlan::WarpAverage {
@@ -257,7 +316,7 @@ impl WarpInput {
                 plane: plane as u8,
             }
         } else {
-            BlendPlan::wedge(block, plane, [x, y], sub, Some(pair))?
+            BlendPlan::masked(block, plane, [x, y], sub, Some(pair))?
         };
         Some(Self {
             leg,
@@ -267,12 +326,41 @@ impl WarpInput {
         })
     }
 
+    pub(super) fn mask_luma_points(self) -> MaskLumaPoints {
+        self.blend.mask_points(self.at)
+    }
+
+    // Compare the luma-space models and grids, not the per-plane filter
+    // branch, which can legitimately differ between luma and chroma.
+    pub(super) fn bind_warps(
+        &mut self,
+        map: &BlockMap,
+        block: &Block,
+        sources: [AffineSource; 2],
+        matrices: [[i32; 6]; 2],
+    ) -> Option<()> {
+        self.bind(map, block, WarpModels::Warps { sources, matrices })
+    }
+
     pub(super) fn bind_translation(
         &mut self,
         map: &BlockMap,
         block: &Block,
         matrix: [i32; 6],
     ) -> Option<()> {
+        self.bind(
+            map,
+            block,
+            WarpModels::Mixed {
+                matrix,
+                translation: block.references[usize::from(1 - self.leg)]?.translation?,
+                filter: block.interpolation_filter?,
+                warp_list: self.leg,
+            },
+        )
+    }
+
+    fn bind(&mut self, map: &BlockMap, block: &Block, models: WarpModels) -> Option<()> {
         let current = [map.coded_width, map.coded_height];
         let size = |r: BlockReference| {
             if r.scaled {
@@ -287,16 +375,16 @@ impl WarpInput {
         let [a, b] = block.references;
         let pair = match &mut self.blend {
             BlendPlan::WarpAverage { pair, .. }
+            | BlendPlan::DifferenceMask {
+                warp: Some(pair), ..
+            }
             | BlendPlan::WedgeMask {
                 warp: Some(pair), ..
             } => pair,
             _ => return None,
         };
-        pair.mixed = Some(MixedPair {
-            matrix,
-            translation: block.references[usize::from(1 - self.leg)]?.translation?,
-            filter: block.interpolation_filter?,
-            warp_list: self.leg,
+        pair.binding = Some(WarpBinding {
+            models,
             subsampling: [map.sampling.ss_hor, map.sampling.ss_ver],
             block: [block.x, block.y, block.width, block.height],
             current,
@@ -393,20 +481,7 @@ impl SamplePlan {
             ],
         };
         let blend = match (block.prediction, block.blend_parameter) {
-            (Prediction::Masked, sign @ (0 | 1)) => BlendPlan::DifferenceMask {
-                inverted: sign != 0,
-                plane: match (plane, sub) {
-                    (0, [0, 0]) => MaskPlane::Luma,
-                    (1, [0, 0]) => MaskPlane::Cb444,
-                    (2, [0, 0]) => MaskPlane::Cr444,
-                    (1, [1, 0]) => MaskPlane::Cb422,
-                    (2, [1, 0]) => MaskPlane::Cr422,
-                    (1, [1, 1]) => MaskPlane::Cb420,
-                    (2, [1, 1]) => MaskPlane::Cr420,
-                    _ => return None,
-                },
-            },
-            (Prediction::Masked, _) => BlendPlan::wedge(block, plane, point, sub, None)?,
+            (Prediction::Masked, _) => BlendPlan::masked(block, plane, point, sub, None)?,
             (Prediction::Warp, _) => mixed?.blend,
             (Prediction::Inter, CWP_EQUAL) => BlendPlan::EqualAverage,
             (Prediction::Inter, first)
@@ -453,9 +528,9 @@ impl SamplePlan {
 
     /// Extra coded luma positions for a chroma difference mask, in row-major
     /// order. Empty for all other plans. For each point, prepare both luma
-    /// inputs from the same map using [super::BlockMap::compound_at]. If a
-    /// point lies outside the coded picture the mask cannot be verified.
-    pub fn mask_luma_points(&self) -> impl ExactSizeIterator<Item = (u32, u32)> + use<> {
+    /// inputs from the same map using the original compound or mixed query
+    /// on plane 0. Points outside the coded picture cannot be verified.
+    pub fn mask_luma_points(&self) -> MaskLumaPoints {
         self.blend.mask_points(self.at)
     }
 
@@ -742,14 +817,15 @@ impl PreparedSample {
     }
 
     /// Supply both prepared inputs of the same sample in reference order.
-    /// Returns None when [SamplePlan::mask_luma_points] is nonempty.
+    /// Returns None when either plan's `mask_luma_points()` is nonempty.
     pub fn combine(self, other: Self) -> Option<CompoundSample> {
         self.combine_checked(other, &[])
     }
 
     /// Apply the chroma difference mask derived from exactly the luma pairs
-    /// in [SamplePlan::mask_luma_points] order. Use one map and its original
-    /// references for all inputs. Both luma legs are needed even at 0/64.
+    /// in [SamplePlan::mask_luma_points] or [super::AffinePlan::mask_luma_points]
+    /// order. Use one map and its original references for all inputs.
+    /// Both luma legs are needed even at 0/64.
     pub fn combine_with_luma(self, other: Self, luma: &[[Self; 2]]) -> Option<CompoundSample> {
         if luma.is_empty() {
             return None;
@@ -811,7 +887,7 @@ impl PreparedSample {
                     inverted,
                 })
             }
-            BlendPlan::DifferenceMask { inverted, .. } => {
+            BlendPlan::DifferenceMask { inverted, warp, .. } => {
                 let mut p = [self.raw; 4];
                 let mut q = [other.raw; 4];
                 for (i, (at, &[x, y])) in self.blend.mask_points(self.at).zip(luma).enumerate() {
@@ -823,6 +899,7 @@ impl PreparedSample {
                             != (BlendPlan::DifferenceMask {
                                 inverted,
                                 plane: MaskPlane::Luma,
+                                warp,
                             })
                     {
                         return None;
@@ -956,6 +1033,7 @@ fn saturated_difference_mask_still_reads_both_predictors() {
                     blend: BlendPlan::DifferenceMask {
                         inverted,
                         plane: MaskPlane::Luma,
+                        warp: None,
                     },
                     at: [0; 2],
                     source: leg,
@@ -996,7 +1074,11 @@ fn saturated_difference_mask_still_reads_both_predictors() {
                     .map(|weight| CompoundBlend::DifferenceMask { weight, inverted })
             );
             for plane in [MaskPlane::Cb444, MaskPlane::Cr422, MaskPlane::Cb420] {
-                let blend = BlendPlan::DifferenceMask { inverted, plane };
+                let blend = BlendPlan::DifferenceMask {
+                    inverted,
+                    plane,
+                    warp: None,
+                };
                 let luma: Vec<_> = blend
                     .mask_points([0; 2])
                     .map(|(u, v)| {

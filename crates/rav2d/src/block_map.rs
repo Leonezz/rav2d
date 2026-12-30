@@ -17,7 +17,8 @@ mod sample;
 pub use crate::headers::FilterMode;
 pub use affine::{AffinePlan, AffineSource, WarpKernel};
 pub use sample::{
-    CompoundBlend, CompoundSample, PreparedSample, SamplePlan, SampleTap, ScaledGrid,
+    CompoundBlend, CompoundSample, MaskLumaPoints, PreparedSample, SamplePlan, SampleTap,
+    ScaledGrid,
 };
 
 /// A native block motion vector in eighths of a luma sample. A scaled
@@ -84,7 +85,7 @@ pub struct Block {
     /// Local inter references only. Neither IBC nor TIP names a normal slot.
     pub references: [Option<BlockReference>; 2],
     // Inter: effective signed first CWP weight, including skip inheritance.
-    // Masked: 0/1 = difference mask sign. Warp: 0 = average.
+    // Masked and Warp: 0/1 = difference mask sign. Warp: -1 = average.
     // For a wedge on either prediction kind the magnitude is
     // WedgeIndex + 2 and a negative sign swaps the inputs. This stores
     // all 68 choices and both signs without growing the leaf.
@@ -93,7 +94,7 @@ pub struct Block {
 
 // Masked values 0 and 1 are reserved for difference masks.
 const WEDGE_BIAS: u8 = 2;
-const WARP_AVERAGE: i8 = 0;
+const WARP_AVERAGE: i8 = -1;
 
 // Keep the filter and weight in existing padding, including on 32-bit targets.
 const _: () = assert!(size_of::<Block>() <= 64);
@@ -273,6 +274,7 @@ impl BlockMap {
             || leg.is_some() != block.references[1].is_some()
             || (block.prediction == Prediction::Masked
                 && (address & PLAIN_LUMA == 0 || masked || leg.is_none()))
+            || (block.difference_mask() && address & PLAIN_LUMA == 0)
         {
             return None;
         }
@@ -559,6 +561,8 @@ impl Builder {
             && block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
         if eligible
             && block.prediction == Prediction::Warp
+            && (!block.difference_mask()
+                || (units.luma[0] != 0 && self.sampling.unfiltered & 1 != 0))
             && block.references[1].is_some() == pair.is_some()
             && models.each_ref().map(Option::is_some) == pair.unwrap_or([true, false])
             && ((units.luma[0] != 0 && self.sampling.unfiltered & 1 != 0)
@@ -608,6 +612,11 @@ impl Builder {
 }
 
 impl Block {
+    fn difference_mask(&self) -> bool {
+        matches!(self.prediction, Prediction::Masked | Prediction::Warp)
+            && matches!(self.blend_parameter, 0 | 1)
+    }
+
     fn read_prediction(
         &mut self,
         seq: &SequenceHeader,
@@ -697,7 +706,8 @@ impl Block {
             && self.skip_txfm
             && builder.warp_pair.is_some_and(|[a, b]| a != b)
             && (builder.units.luma[0] != 0 || builder.units.chroma[0] != 0);
-        if wedge && (masked || (self.prediction == Warp && builder.warp_pair.is_some())) {
+        let warp_pair = self.prediction == Warp && builder.warp_pair.is_some();
+        if wedge && (masked || warp_pair) {
             let code = inter
                 .wedge_idx
                 .checked_add_unsigned(WEDGE_BIAS)
@@ -708,11 +718,11 @@ impl Block {
                 1 => -code,
                 _ => return Err(Inconsistent),
             };
+        } else if masked || (warp_pair && inter.comp_type == CompInterType::Seg as u8) {
+            self.blend_parameter = inter.mask_sign as i8;
         } else if self.prediction == Warp {
             // The signed wedge code can coincide with the equal CWP weight.
             self.blend_parameter = WARP_AVERAGE;
-        } else if masked {
-            self.blend_parameter = inter.mask_sign as i8;
         } else if self.prediction == Inter && self.references[1].is_some() {
             self.blend_parameter = inter.cwp_idx;
         }

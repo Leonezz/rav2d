@@ -1,6 +1,6 @@
 //! Single and compound affine predictions (§§7.13.3.14, 7.13.3.19–20).
 
-use super::sample::{Axis, PreparedSample, WarpInput, load_inputs, load_tap};
+use super::sample::{Axis, MaskLumaPoints, PreparedSample, WarpInput, load_inputs, load_tap};
 use super::{Block, BlockMap, Capture, Prediction, SamplePlan, SampleTap};
 use crate::headers::WarpedMotionParams;
 use crate::levels::BlockSize;
@@ -101,10 +101,10 @@ impl BlockMap {
         self.warp_at(plane, x, y, None)
     }
 
-    /// Two observed warps with equal averaging or a fixed wedge.
-    /// Each leg can use a different matrix, kernel and grid.
-    /// Even for a zero weight, use [AffinePlan::prepare] for
-    /// both in list order, then [PreparedSample::combine] once per sample.
+    /// Two observed warps with averaging, a wedge or a difference mask.
+    /// Each leg can use a different matrix, kernel and grid. Prepare both
+    /// in list order, even for a zero weight. For a chroma difference mask
+    /// also prepare both legs at each [AffinePlan::mask_luma_points] position.
     pub fn compound_affine_at(
         &self,
         plane: usize,
@@ -113,12 +113,24 @@ impl BlockMap {
     ) -> Option<(&Block, [AffinePlan; 2])> {
         let (block, a) = self.warp_at(plane, x, y, Some(0))?;
         let (_, b) = self.warp_at(plane, x, y, Some(1))?;
-        Some((block, [a, b]))
+        let mut plans = [a, b];
+        if block.difference_mask() {
+            for plan in &mut plans {
+                plan.compound.as_mut()?.bind_warps(
+                    self,
+                    block,
+                    [a.source, b.source],
+                    [a.matrix, b.matrix],
+                )?;
+            }
+        }
+        Some((block, plans))
     }
 
-    /// One translation and one global warp with equal averaging or a fixed
-    /// wedge. Plans are returned by kind. Use their ref_list() values to
-    /// prepare both legs and combine them in the original reference order.
+    /// One translation and one global warp with averaging, a wedge or a
+    /// difference mask. Plans are returned by kind. Use their ref_list()
+    /// values to prepare both legs in the original reference order.
+    /// Both plans return the same [MaskLumaPoints].
     pub fn mixed_affine_at(
         &self,
         plane: usize,
@@ -305,6 +317,14 @@ impl AffinePlan {
     /// Reference order (0 or 1), None for a single prediction.
     pub fn ref_list(&self) -> Option<u8> {
         self.compound.map(|input| input.leg)
+    }
+
+    /// Additional luma inputs for a chroma difference mask. Use the same
+    /// query on plane 0 and supply both legs to [PreparedSample::combine_with_luma].
+    /// Empty for single predictions and all other blends.
+    pub fn mask_luma_points(&self) -> MaskLumaPoints {
+        self.compound
+            .map_or_else(MaskLumaPoints::default, WarpInput::mask_luma_points)
     }
 
     pub fn source(&self) -> AffineSource {
