@@ -646,6 +646,12 @@ pub fn prep_8tap<BD: BitDepth>(
     );
 }
 
+// A high-depth sharp prediction fits i16 only after centering.
+#[inline(always)]
+fn prep_8tap_vertical(sum: i32, bits: i32, bias: i16) -> i16 {
+    (((sum + (1 << (bits - 1))) >> bits) - i32::from(bias)) as i16
+}
+
 // Select taps at the original unit width and height even for a 1x1 replay.
 #[inline(always)]
 pub(crate) fn prep_8tap_filtered<BD: BitDepth>(
@@ -683,9 +689,8 @@ pub(crate) fn prep_8tap_filtered<BD: BitDepth>(
             for y in 0..h {
                 for x in 0..w {
                     let mi = (y + 3) * 64 + x;
-                    tmp[y * tmp_stride + x] =
-                        ((filter_8tap_i16(&mid, mi, &fv, 64) + ((1 << bits) >> 1)) >> bits) as i16
-                            - bias;
+                    let sum = filter_8tap_i16(&mid, mi, &fv, 64);
+                    tmp[y * tmp_stride + x] = prep_8tap_vertical(sum, bits, bias);
                 }
             }
         }
@@ -1688,7 +1693,7 @@ pub(crate) fn prep_8tap_scaled_unit<BD: BitDepth>(
         for x in 0..w {
             tmp[tmp_p + x] = if let Some(ref f) = fv {
                 let sum = filter_8tap_ring(&mid, &order, x, f);
-                ((sum + (1 << (bits - 1))) >> bits) as i16 - bias
+                prep_8tap_vertical(sum, bits, bias)
             } else {
                 mid[order[3]][x] - bias
             };
@@ -2305,6 +2310,58 @@ mod tests {
         let abcd = [64i16, 0, 0, 64];
         warp_affine_8x8_8bpc(&mut dst, 8, &src, 22, 3 * 22 + 3, &abcd, 0, 0);
         assert!(dst.iter().any(|&v| v > 0));
+    }
+
+    fn sharp_prep_extremes(scaled: bool) {
+        // At half phase a 2-D sharp convolution can reach 36983 before
+        // centering. Select the sign of each tap product to hit both extrema.
+        let sharp = crate::headers::FilterMode::Sharp8Tap as i32;
+        let taps = [-2i8, 6, -12, 40, 40, -12, 6, -2];
+        assert_eq!(get_h_filter(8, sharp, 8), Some(taps));
+        for (depth, expected) in [(10, [28764, -28780]), (12, [28791, -28794])] {
+            for (i, value) in expected.into_iter().enumerate() {
+                let mut src = [0u16; 16 * 16];
+                for y in 0..8 {
+                    for x in 0..8 {
+                        if (taps[y].is_positive() == taps[x].is_positive()) == (i == 0) {
+                            src[y * 16 + x] = (1 << depth) - 1;
+                        }
+                    }
+                }
+                let mut tmp = [0i16; 64];
+                let bd = BitDepth16::new(depth);
+                if scaled {
+                    prep_8tap_scaled(
+                        bd,
+                        &mut tmp,
+                        8,
+                        &src,
+                        3 * 16 + 3,
+                        16,
+                        8,
+                        8,
+                        512,
+                        512,
+                        768,
+                        768,
+                        sharp,
+                    );
+                } else {
+                    prep_8tap(bd, &mut tmp, 8, &src, 3 * 16 + 3, 16, 8, 8, 8, 8, sharp);
+                }
+                assert_eq!(tmp[0], value);
+            }
+        }
+    }
+
+    #[test]
+    fn sharp_prep_centres_before_narrowing() {
+        sharp_prep_extremes(false);
+    }
+
+    #[test]
+    fn scaled_sharp_prep_centres_before_narrowing() {
+        sharp_prep_extremes(true);
     }
 
     #[test]
