@@ -1,4 +1,4 @@
-//! Single and equal-average affine predictions (§§7.13.3.14, 7.13.3.19–20).
+//! Single and compound affine predictions (§§7.13.3.14, 7.13.3.19–20).
 
 use super::sample::{Axis, PreparedSample, WarpInput, load_inputs, load_tap};
 use super::{Block, BlockMap, Capture, Prediction, SamplePlan, SampleTap};
@@ -101,8 +101,9 @@ impl BlockMap {
         self.warp_at(plane, x, y, None)
     }
 
-    /// Two observed global or local warps with equal averaging. Each leg can use
-    /// a different matrix, kernel and grid. Use [AffinePlan::prepare] for
+    /// Two observed warps with equal averaging, or a wedge on two local
+    /// warps. Each leg can use a different matrix, kernel and grid.
+    /// Even for a zero weight, use [AffinePlan::prepare] for
     /// both in list order, then [PreparedSample::combine] once per sample.
     pub fn compound_affine_at(
         &self,
@@ -263,7 +264,7 @@ impl BlockMap {
                 projection,
                 bit_depth: self.sampling.bit_depth,
                 compound: match list {
-                    Some(leg) => Some(WarpInput::new(block, plane, [x, y], leg)?),
+                    Some(leg) => Some(WarpInput::new(block, plane, [x, y], sub, leg)?),
                     None => None,
                 },
             },
@@ -387,7 +388,7 @@ impl AffinePlan {
         u16::try_from(self.filter(read)?).ok()
     }
 
-    /// Preserve four fractional bits for an observed equal-average pair.
+    /// Preserve four fractional bits for an observed compound pair.
     /// A single prediction cannot be prepared for blending.
     pub fn prepare(&self, read: impl FnMut(SampleTap) -> Option<u16>) -> Option<PreparedSample> {
         let input = self.compound?;

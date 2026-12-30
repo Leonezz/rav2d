@@ -83,7 +83,8 @@ pub struct Block {
     /// Local inter references only. Neither IBC nor TIP names a normal slot.
     pub references: [Option<BlockReference>; 2],
     // Inter: effective signed first CWP weight, including skip inheritance.
-    // Masked: 0/1 = difference mask sign. For a wedge the magnitude is
+    // Masked: 0/1 = difference mask sign. Warp: 0 = average.
+    // For a wedge on either prediction kind the magnitude is
     // WedgeIndex + 2 and a negative sign swaps the inputs. This stores
     // all 68 choices and both signs without growing the leaf.
     blend_parameter: i8,
@@ -91,6 +92,7 @@ pub struct Block {
 
 // Masked values 0 and 1 are reserved for difference masks.
 const WEDGE_BIAS: u8 = 2;
+const WARP_AVERAGE: i8 = 0;
 
 // Keep the filter and weight in existing padding, including on 32-bit targets.
 const _: () = assert!(size_of::<Block>() <= 64);
@@ -694,24 +696,27 @@ impl Block {
             && self.skip_txfm
             && builder.warp_pair.is_some_and(|[a, b]| a != b)
             && (builder.units.luma[0] != 0 || builder.units.chroma[0] != 0);
+        if wedge && (masked || (self.prediction == Warp && builder.warp_pair == Some([true; 2]))) {
+            let code = inter
+                .wedge_idx
+                .checked_add_unsigned(WEDGE_BIAS)
+                .filter(|&x| x >= WEDGE_BIAS as i8)
+                .ok_or(Inconsistent)?;
+            self.blend_parameter = match inter.wedge_sign {
+                0 => code,
+                1 => -code,
+                _ => return Err(Inconsistent),
+            };
+        } else if self.prediction == Warp {
+            // The signed wedge code can coincide with the equal CWP weight.
+            self.blend_parameter = WARP_AVERAGE;
+        } else if masked {
+            self.blend_parameter = inter.mask_sign as i8;
+        } else if self.prediction == Inter && self.references[1].is_some() {
+            self.blend_parameter = inter.cwp_idx;
+        }
         if self.prediction == Inter || masked || mixed {
             use FilterMode::*;
-            if masked && wedge {
-                let code = inter
-                    .wedge_idx
-                    .checked_add_unsigned(WEDGE_BIAS)
-                    .filter(|&x| x >= WEDGE_BIAS as i8)
-                    .ok_or(Inconsistent)?;
-                self.blend_parameter = match inter.wedge_sign {
-                    0 => code,
-                    1 => -code,
-                    _ => return Err(Inconsistent),
-                };
-            } else if masked {
-                self.blend_parameter = inter.mask_sign as i8;
-            } else if self.references[1].is_some() {
-                self.blend_parameter = inter.cwp_idx;
-            }
             self.interpolation_filter = [Regular8Tap, Smooth8Tap, Sharp8Tap, Bilinear]
                 .get(inter.filter as usize)
                 .copied();

@@ -110,6 +110,7 @@ enum BlendPlan {
         inverted: bool,
         mask: u8,
         plane: u8,
+        warp_sources: Option<[u8; 2]>,
     },
 }
 
@@ -125,6 +126,30 @@ enum MaskPlane {
 }
 
 impl BlendPlan {
+    fn wedge(
+        block: &Block,
+        plane: usize,
+        point: [u32; 2],
+        sub: [i32; 2],
+        warp_sources: Option<[u8; 2]>,
+    ) -> Option<Self> {
+        let code = block.blend_parameter;
+        let index = code.unsigned_abs().checked_sub(super::WEDGE_BIAS)?;
+        let local = [
+            point[0].checked_sub(block.x >> sub[0])?,
+            point[1].checked_sub(block.y >> sub[1])?,
+        ];
+        let mask =
+            crate::wedge::masks().wedge_sample([block.width, block.height], index, sub, local)?;
+        Some(Self::WedgeMask {
+            index,
+            inverted: code < 0,
+            mask,
+            plane: plane as u8,
+            warp_sources,
+        })
+    }
+
     // A chroma sample consumes 1, 2 or 4 distinct luma masks (§7.13.3.30).
     fn mask_size(self) -> [u32; 2] {
         use MaskPlane::*;
@@ -204,20 +229,34 @@ struct MixedPair {
 pub(super) struct WarpInput {
     pub(super) leg: u8,
     at: [u16; 2],
-    plane: u8,
-    sources: [u8; 2],
-    mixed: Option<MixedPair>,
+    source: u8,
+    blend: BlendPlan,
 }
 
 impl WarpInput {
-    pub(super) fn new(block: &Block, plane: usize, [x, y]: [u32; 2], leg: u8) -> Option<Self> {
+    pub(super) fn new(
+        block: &Block,
+        plane: usize,
+        [x, y]: [u32; 2],
+        sub: [i32; 2],
+        leg: u8,
+    ) -> Option<Self> {
         let [a, b] = block.references;
+        let sources = [source_key(a?)?, source_key(b?)?];
+        let blend = if block.blend_parameter == super::WARP_AVERAGE {
+            BlendPlan::WarpAverage {
+                sources,
+                plane: plane as u8,
+                mixed: None,
+            }
+        } else {
+            BlendPlan::wedge(block, plane, [x, y], sub, Some(sources))?
+        };
         Some(Self {
             leg,
             at: [u16::try_from(x).ok()?, u16::try_from(y).ok()?],
-            plane: plane as u8,
-            sources: [source_key(a?)?, source_key(b?)?],
-            mixed: None,
+            source: sources[usize::from(leg)],
+            blend,
         })
     }
 
@@ -239,7 +278,10 @@ impl WarpInput {
             }
         };
         let [a, b] = block.references;
-        self.mixed = Some(MixedPair {
+        let BlendPlan::WarpAverage { mixed, .. } = &mut self.blend else {
+            return None;
+        };
+        *mixed = Some(MixedPair {
             matrix,
             translation: block.references[usize::from(1 - self.leg)]?.translation?,
             filter: block.interpolation_filter?,
@@ -252,22 +294,14 @@ impl WarpInput {
         Some(())
     }
 
-    fn blend(self) -> BlendPlan {
-        BlendPlan::WarpAverage {
-            sources: self.sources,
-            plane: self.plane,
-            mixed: self.mixed,
-        }
-    }
-
     pub(super) fn prepare(self, raw: i16, bit_depth: u8) -> PreparedSample {
         PreparedSample {
             raw,
             at: self.at,
-            source: self.sources[usize::from(self.leg)],
+            source: self.source,
             bit_depth,
             leg: self.leg,
-            blend: self.blend(),
+            blend: self.blend,
         }
     }
 }
@@ -361,26 +395,8 @@ impl SamplePlan {
                     _ => return None,
                 },
             },
-            (Prediction::Masked, code) => {
-                let index = code.unsigned_abs().checked_sub(super::WEDGE_BIAS)?;
-                let local = [
-                    point[0].checked_sub(block.x >> sub[0])?,
-                    point[1].checked_sub(block.y >> sub[1])?,
-                ];
-                let mask = crate::wedge::masks().wedge_sample(
-                    [block.width, block.height],
-                    index,
-                    sub,
-                    local,
-                )?;
-                BlendPlan::WedgeMask {
-                    index,
-                    inverted: code < 0,
-                    mask,
-                    plane: plane as u8,
-                }
-            }
-            (Prediction::Warp, CWP_EQUAL) => mixed?.blend(),
+            (Prediction::Masked, _) => BlendPlan::wedge(block, plane, point, sub, None)?,
+            (Prediction::Warp, super::WARP_AVERAGE) => mixed?.blend,
             (Prediction::Inter, CWP_EQUAL) => BlendPlan::EqualAverage,
             (Prediction::Inter, first)
                 if leg.is_some() && CWP_WEIGHTING_FACTOR.iter().any(|row| row.contains(&first)) =>

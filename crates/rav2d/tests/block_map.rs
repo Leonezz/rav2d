@@ -607,6 +607,57 @@ fn compound_local_warp_uses_both_fitted_models_only_where_observed() {
 }
 
 #[test]
+fn compound_local_wedge_uses_component_mask_and_both_unrounded_predictions() {
+    // AVM 1.0.0 rotating I420, 64x64, QP 154. The lower right 32x32
+    // uses NEW_NEWMV and two fitted local models, wedge 38 with sign 1.
+    let data = include_bytes!("data/local-compound-wedge.obu");
+    let mut d = decoder(data, 1, true);
+    let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
+    let (pic, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    let map = map.unwrap();
+    assert_eq!(pic.frame_hdr.as_ref().unwrap().frame_offset, 2);
+    // List-ordered native Q4, effective first weight and AVM output.
+    // At Y(41,32), rounding the inputs separately would give 155.
+    for (pl, x, y, q4, first, value) in [
+        (0, 32, 32, [2765, 2440], 0, 153),
+        (0, 41, 32, [2467, 2472], 4, 154),
+        (0, 47, 32, [1808, 2134], 64, 113),
+        (1, 22, 16, [2075, 2177], 46, 131),
+        (2, 22, 20, [1435, 1354], 46, 88),
+    ] {
+        let (block, plans) = map.compound_affine_at(pl, x, y).unwrap();
+        assert_eq!(block.prediction, Prediction::Warp);
+        assert!(map.compound_at(pl, x, y).is_none());
+        assert!(map.mixed_affine_at(pl, x, y).is_none());
+        let [a, b] = [0, 1].map(|i| {
+            let p = plans[i];
+            assert_eq!(p.ref_list(), Some(i as u8));
+            assert_eq!(p.source(), AffineSource::Local);
+            // Even a zero-weight input was loaded.
+            assert!(p.prepare(|_| None).is_none());
+            let input = p
+                .prepare(|t| read_sample(&refs[i], pl, t.at.0, t.at.1))
+                .unwrap();
+            assert_eq!(input.interpolated(), q4[i]);
+            input
+        });
+        assert_eq!(b.combine(a), None);
+        let sample = a.combine(b).unwrap();
+        assert_eq!(
+            sample.inputs,
+            [first, 64 - first].map(|weight| CompoundBlend::WedgeMask {
+                weight,
+                index: 38,
+                inverted: true,
+            })
+        );
+        assert_eq!(sample.value, value);
+        assert_eq!(read_sample(&pic, pl, x, y), Some(value));
+    }
+    assert!(map.compound_affine_at(0, 31, 32).is_none());
+}
+
+#[test]
 fn compound_warp_preserves_aliases_and_rejects_residuals() {
     let mut d = decoder(include_bytes!("data/global-warp-derived-444.obu"), 1, true);
     let reference = d.get_picture().unwrap();
