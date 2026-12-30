@@ -3162,6 +3162,19 @@ fn empty_switch_reference_list_cannot_predict_an_inter_block() {
     ));
 }
 
+// AVM 1.0.0, 96x96 two-layer ramp with a 17-frame lookahead. At M1
+// hint 3 the two future pictures at hint 8 have distinct layer scores.
+#[test]
+fn bit_exact_implicit_reference_tie() {
+    check_square_display(
+        "mt-reference-tie.obu",
+        96,
+        1,
+        20,
+        "a612b114b0baec8b5431d6fd6f7dbc64",
+    );
+}
+
 // AVM 1.0.0 two-layer streams. Reordered TIP, explicit redisplay and
 // independent layers with equal hints. Hashes cover avmdec's display order.
 #[test]

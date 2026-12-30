@@ -2806,7 +2806,7 @@ fn get_ref_frames(
         _res_ratio_log2: 0,
     });
     let mut sort_idx = [0u8; crate::headers::NUM_REF_FRAMES];
-    let mut n_refs = 0i32;
+    let mut n_refs = 0usize;
     let mut restricted = 0u16;
     let mut have_fwd_refs = false;
     let poc = hdr.display_order_hint;
@@ -2891,83 +2891,63 @@ fn get_ref_frames(
             _res_ratio_log2: res_ratio,
         };
 
-        let mut m = 0usize;
-        while m < n_refs as usize {
-            let r2 = &ref_info[sort_idx[m] as usize];
-            if score == r2.score && ref_poc == r2.poc && ref_mlayer == r2.mlayer {
-                break;
-            }
-            m += 1;
-        }
-        if (m as i32) < n_refs {
+        if sort_idx[..n_refs].iter().any(|&slot| {
+            let other = &ref_info[usize::from(slot)];
+            score == other.score && ref_poc == other.poc && ref_mlayer == other.mlayer
+        }) {
             continue;
         }
 
         maxq = imax(ref_qidx as i32, maxq);
         minq = imin(ref_qidx as i32, minq);
 
-        while m > 0 {
-            let idx = sort_idx[m - 1] as usize;
-            if ref_info[idx].score <= score {
-                break;
-            }
-            sort_idx[m] = idx as u8;
-            m -= 1;
-        }
-        sort_idx[m] = n as u8;
+        sort_idx[n_refs] = n as u8;
         n_refs += 1;
         last_refhdr_ptr = Some(refhdr_ptr);
     }
 
-    if n_refs > 7 {
+    // §7.7 get_unmapped_ref visits slots before score sorting. Equal
+    // distances keep the first slot, even across different M layers.
+    let ranked = &mut sort_idx[..n_refs];
+    if n_refs > REFS_PER_FRAME {
         let q_thr = (maxq + minq + 1) >> 1;
-        let mut maxpocdiff = [0i32; 2];
-        let mut num = [0i32; 2];
-        let mut furthest_idx = [0usize; 2];
-        for n in 0..n_refs as usize {
-            let r = &ref_info[sort_idx[n] as usize];
-            if (r.qidx as i32) < q_thr {
+        let mut sides = [(0, 0, 0); 2];
+        for &slot in ranked.iter() {
+            let r = &ref_info[usize::from(slot)];
+            if i32::from(r.qidx) < q_thr || r.pocdiff == 0 {
                 continue;
             }
-            if r.pocdiff > 0 {
-                if (r.pocdiff as i32) > maxpocdiff[0] {
-                    maxpocdiff[0] = r.pocdiff as i32;
-                    furthest_idx[0] = n;
-                }
-                num[0] += 1;
-            } else if r.pocdiff < 0 {
-                if (r.pocdiff as i32) < maxpocdiff[1] {
-                    maxpocdiff[1] = r.pocdiff as i32;
-                    furthest_idx[1] = n;
-                }
-                num[1] += 1;
+            let (count, distance, furthest) = &mut sides[usize::from(r.pocdiff < 0)];
+            *count += 1;
+            if r.pocdiff.unsigned_abs() > *distance {
+                *distance = r.pocdiff.unsigned_abs();
+                *furthest = slot;
             }
         }
-        let idx = if num[0] > num[1] {
-            furthest_idx[0]
-        } else if num[0] < num[1] {
-            furthest_idx[1]
+        let [past, future] = sides;
+        let (count, _, slot) = if (past.0, past.1) >= (future.0, future.1) {
+            past
         } else {
-            furthest_idx[if maxpocdiff[0] < -maxpocdiff[1] { 1 } else { 0 }]
+            future
         };
-        if idx < 7 {
-            sort_idx.copy_within(idx + 1..8, idx);
-            sort_idx[7] = idx as u8;
+        if count != 0 {
+            ref_info[usize::from(slot)].score = i32::MAX;
         }
     }
+    ranked.sort_unstable_by_key(|&slot| (ref_info[usize::from(slot)].score, slot));
 
     // §7.7 appends restricted pictures in slot order only after size
     // resolution. They cannot anchor the first pass or displace a candidate.
-    while restricted != 0 && n_refs < 7 {
-        sort_idx[n_refs as usize] = restricted.trailing_zeros() as u8;
+    while restricted != 0 && n_refs < REFS_PER_FRAME {
+        sort_idx[n_refs] = restricted.trailing_zeros() as u8;
         restricted &= restricted - 1;
         n_refs += 1;
     }
-    for n in 0..7usize {
-        hdr.refidx[n] = sort_idx[if (n as i32) < n_refs { n } else { 0 }] as i8;
+    for n in 0..REFS_PER_FRAME {
+        hdr.refidx[n] = sort_idx[if n < n_refs { n } else { 0 }] as i8;
     }
 
-    imin(7, n_refs)
+    n_refs.min(REFS_PER_FRAME) as i32
 }
 
 fn find_motion_field_refs(
@@ -4441,6 +4421,44 @@ mod tests {
             );
             assert!(matches!(hdr.refidx[..2], [0, 2] | [2, 0]));
         }
+    }
+
+    fn rank_embedded_references(hint: u8, pictures: [(u8, u8, u16); 8], expected: [i8; 7]) {
+        let seq = SequenceHeader {
+            max_mlayer_id: 1,
+            ..Default::default()
+        };
+        let mut hdr = make_ref_hdr(hint, FrameType::Inter, 96, 96, 210);
+        hdr.mlayer_id = 1;
+        let mut refs: [RefState; NUM_REF_FRAMES] = Default::default();
+        for (slot, (layer, order, q)) in refs.iter_mut().zip(pictures) {
+            let mut source = make_ref_hdr(order, FrameType::Inter, 96, 96, q);
+            source.mlayer_id = layer;
+            slot.p.frame_hdr = Some(Arc::new(source));
+        }
+        for known_size in [false, true] {
+            let count = get_ref_frames(&mut hdr, &seq, &refs, known_size, u16::MAX);
+            assert_eq!(count as usize, REFS_PER_FRAME);
+            assert_eq!(hdr.refidx, expected);
+        }
+    }
+
+    #[test]
+    fn implicit_reference_removal_precedes_ranking() {
+        // mt-reference-tie.obu, M1 at hint 3. Slots 1 and 5 tie for
+        // furthest future. Slot 1 is visited first despite its worse score.
+        let orders = [3, 8, 4, 2, 1, 8, 4, 2];
+        let refs = std::array::from_fn(|i| (u8::from(i >= 5), orders[i], 210));
+        rank_embedded_references(3, refs, [0, 6, 7, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn implicit_reference_removal_can_have_no_candidate() {
+        // Only the co-located M0 picture meets qThresh. §7.7 returns -1,
+        // so ranking alone decides which seven references to use.
+        let mut refs = std::array::from_fn(|i| (1, 8 - i as u8, 60));
+        refs[0] = (0, 8, 110);
+        rank_embedded_references(8, refs, [1, 2, 3, 0, 4, 5, 6]);
     }
 
     #[test]
