@@ -2,7 +2,7 @@
 
 use rav2d::block_map::{
     AffinePlan, AffineSource, BlockMap, BlockMapError, BlockReference, CompoundBlend, FilterMode,
-    Prediction, SamplePlan, SampleTap, Translation, WarpKernel,
+    Prediction, PreparedSample, SamplePlan, SampleTap, Translation, WarpKernel,
 };
 use rav2d::{Data, Decoder, Picture, Rav2dError, Settings};
 
@@ -610,6 +610,20 @@ fn compound_local_warp_uses_both_fitted_models_only_where_observed() {
 // position, native MC inputs in list order, first weight and AVM sample.
 type WedgePoint = (usize, u32, u32, [i32; 2], u8, u16);
 
+fn check_wedge_blend([a, b]: [PreparedSample; 2], first: u8, value: u16) {
+    assert_eq!(b.combine(a), None);
+    let sample = a.combine(b).unwrap();
+    assert_eq!(
+        sample.inputs,
+        [first, 64 - first].map(|weight| CompoundBlend::WedgeMask {
+            weight,
+            index: 38,
+            inverted: true,
+        })
+    );
+    assert_eq!(sample.value, value);
+}
+
 fn check_warp_wedge(data: &[u8], source: AffineSource, cases: &[WedgePoint]) -> BlockMap {
     let mut d = decoder(data, 1, true);
     let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
@@ -633,17 +647,7 @@ fn check_warp_wedge(data: &[u8], source: AffineSource, cases: &[WedgePoint]) -> 
             assert_eq!(input.interpolated(), q4[i]);
             input
         });
-        assert_eq!(b.combine(a), None);
-        let sample = a.combine(b).unwrap();
-        assert_eq!(
-            sample.inputs,
-            [first, 64 - first].map(|weight| CompoundBlend::WedgeMask {
-                weight,
-                index: 38,
-                inverted: true,
-            })
-        );
-        assert_eq!(sample.value, value);
+        check_wedge_blend([a, b], first, value);
         assert_eq!(read_sample(&pic, pl, x, y), Some(value));
     }
     map
@@ -692,6 +696,79 @@ fn compound_global_wedge_requires_two_warps_and_no_residual() {
     assert!(!residual.skip_txfm && residual.references[1].is_some());
     for pl in 0..3 {
         assert!(map.compound_affine_at(pl, 0, 0).is_none());
+    }
+}
+
+#[test]
+fn mixed_global_wedge_preserves_order_and_rejects_residuals() {
+    // In record 6 replace GM bits [73,108) or [108,143) by is_global=0,
+    // including the length field in the coordinates. The tile starts at
+    // bit 112 instead of 144. Both variants retain all 286 tile bytes.
+    let mut first_order = None;
+    for (t, tail, cases) in [
+        (
+            0,
+            [0xb3, 0xf6, 0xdd, 0x9e, 0xe0],
+            [
+                (0, 64, 96, [2096, 1931], 0, 121),
+                (0, 73, 96, [1840, 1931], 4, 120),
+                (1, 36, 49, [1824, 1951], 2, 122),
+                (2, 36, 49, [1904, 1835], 2, 115),
+            ],
+        ),
+        (
+            1,
+            [0xe1, 0xeb, 0xfa, 0xdd, 0x50],
+            [
+                (0, 64, 96, [2052, 1696], 0, 106),
+                (0, 78, 96, [1887, 2016], 60, 118),
+                (1, 36, 49, [1700, 2160], 2, 134),
+                (2, 36, 49, [1580, 1952], 2, 121),
+            ],
+        ),
+    ] {
+        let mut data = include_bytes!("data/global-compound-wedge.obu").to_vec();
+        let start = 4629;
+        assert_eq!(&data[start..start + 2], &[0xae, 2]);
+        data[start] = 0xaa;
+        data.splice(start + 9..start + 18, tail);
+        let mut d = decoder(&data, 1, true);
+        let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
+        let (pic, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+        let map = map.unwrap();
+        for (pl, x, y, q4, first, value) in cases {
+            let (block, trans, warp) = map.mixed_affine_at(pl, x, y).unwrap();
+            assert_eq!(block.prediction, Prediction::Warp);
+            assert_eq!(map.compound_affine_at(pl, x, y), None);
+            assert_eq!(map.compound_at(pl, x, y), None);
+            assert_eq!(trans.ref_list(), Some(t as u8));
+            assert_eq!(warp.ref_list(), Some(1 - t as u8));
+            assert_eq!(warp.source(), AffineSource::Global);
+            assert_eq!(trans.prepare(|_| None), None);
+            assert_eq!(warp.prepare(|_| None), None);
+            let pair = [0, 1].map(|i| {
+                let read = |tap: SampleTap| read_sample(&refs[i], pl, tap.at.0, tap.at.1);
+                if i == t {
+                    trans.prepare(read)
+                } else {
+                    warp.prepare(read)
+                }
+                .unwrap()
+            });
+            assert_eq!(pair.map(|p| p.interpolated()), q4);
+            check_wedge_blend(pair, first, value);
+            assert_eq!(read_sample(&pic, pl, x, y), Some(value));
+            if pl == 0 && x == 64 {
+                // Same slots and mask, but opposite dispatch.
+                if let Some(a) = first_order.replace(pair[0]) {
+                    assert_eq!(a.combine(pair[1]), None);
+                }
+            }
+        }
+        assert!(!map.at(0, 0).unwrap().skip_txfm);
+        for pl in 0..3 {
+            assert_eq!(map.mixed_affine_at(pl, 0, 0), None);
+        }
     }
 }
 

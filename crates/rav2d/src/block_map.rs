@@ -78,7 +78,8 @@ pub struct Block {
     /// Inter mode before any implicit optical-flow refinement (§5.20.7.6).
     pub inter_mode: Option<u8>,
     /// Resolved filter selector for translational inter prediction. Use
-    /// [BlockMap::sample_at] or [BlockMap::compound_at] to check eligibility.
+    /// [BlockMap::sample_at], [BlockMap::compound_at] or
+    /// [BlockMap::mixed_affine_at] to check eligibility.
     pub interpolation_filter: Option<FilterMode>,
     /// Local inter references only. Neither IBC nor TIP names a normal slot.
     pub references: [Option<BlockReference>; 2],
@@ -696,7 +697,7 @@ impl Block {
             && self.skip_txfm
             && builder.warp_pair.is_some_and(|[a, b]| a != b)
             && (builder.units.luma[0] != 0 || builder.units.chroma[0] != 0);
-        if wedge && (masked || (self.prediction == Warp && builder.warp_pair == Some([true; 2]))) {
+        if wedge && (masked || (self.prediction == Warp && builder.warp_pair.is_some())) {
             let code = inter
                 .wedge_idx
                 .checked_add_unsigned(WEDGE_BIAS)

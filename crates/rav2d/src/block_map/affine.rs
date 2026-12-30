@@ -116,9 +116,9 @@ impl BlockMap {
         Some((block, [a, b]))
     }
 
-    /// One translation and one global warp with equal averaging. Plans
-    /// are returned by kind. Use their ref_list() values to prepare and
-    /// combine both legs from this query in the original reference order.
+    /// One translation and one global warp with equal averaging or a fixed
+    /// wedge. Plans are returned by kind. Use their ref_list() values to
+    /// prepare both legs and combine them in the original reference order.
     pub fn mixed_affine_at(
         &self,
         plane: usize,

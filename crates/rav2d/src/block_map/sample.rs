@@ -90,9 +90,8 @@ enum BlendPlan {
     // Keep a compound warp distinct from a pair of translations. Both
     // inputs must describe the same ordered local references and plane.
     WarpAverage {
-        sources: [u8; 2],
+        pair: WarpPair,
         plane: u8,
-        mixed: Option<MixedPair>,
     },
     ImplicitMask {
         first: u8,
@@ -110,7 +109,7 @@ enum BlendPlan {
         inverted: bool,
         mask: u8,
         plane: u8,
-        warp_sources: Option<[u8; 2]>,
+        warp: Option<WarpPair>,
     },
 }
 
@@ -131,7 +130,7 @@ impl BlendPlan {
         plane: usize,
         point: [u32; 2],
         sub: [i32; 2],
-        warp_sources: Option<[u8; 2]>,
+        warp: Option<WarpPair>,
     ) -> Option<Self> {
         let code = block.blend_parameter;
         let index = code.unsigned_abs().checked_sub(super::WEDGE_BIAS)?;
@@ -146,7 +145,7 @@ impl BlendPlan {
             inverted: code < 0,
             mask,
             plane: plane as u8,
-            warp_sources,
+            warp,
         })
     }
 
@@ -210,6 +209,12 @@ fn source_key(reference: BlockReference) -> Option<u8> {
     u8::try_from(usize::from(reference.slot) * REFS_PER_FRAME + usize::from(reference.ref_idx)).ok()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WarpPair {
+    sources: [u8; 2],
+    mixed: Option<MixedPair>,
+}
+
 // The transform, actual translation and their grids must agree even when
 // two different predictions use the same ranked references and DPB slots.
 // This is per-query state, never retained in the leaf or the frame map.
@@ -242,20 +247,22 @@ impl WarpInput {
         leg: u8,
     ) -> Option<Self> {
         let [a, b] = block.references;
-        let sources = [source_key(a?)?, source_key(b?)?];
+        let pair = WarpPair {
+            sources: [source_key(a?)?, source_key(b?)?],
+            mixed: None,
+        };
         let blend = if block.blend_parameter == super::WARP_AVERAGE {
             BlendPlan::WarpAverage {
-                sources,
+                pair,
                 plane: plane as u8,
-                mixed: None,
             }
         } else {
-            BlendPlan::wedge(block, plane, [x, y], sub, Some(sources))?
+            BlendPlan::wedge(block, plane, [x, y], sub, Some(pair))?
         };
         Some(Self {
             leg,
             at: [u16::try_from(x).ok()?, u16::try_from(y).ok()?],
-            source: sources[usize::from(leg)],
+            source: pair.sources[usize::from(leg)],
             blend,
         })
     }
@@ -278,10 +285,14 @@ impl WarpInput {
             }
         };
         let [a, b] = block.references;
-        let BlendPlan::WarpAverage { mixed, .. } = &mut self.blend else {
-            return None;
+        let pair = match &mut self.blend {
+            BlendPlan::WarpAverage { pair, .. }
+            | BlendPlan::WedgeMask {
+                warp: Some(pair), ..
+            } => pair,
+            _ => return None,
         };
-        *mixed = Some(MixedPair {
+        pair.mixed = Some(MixedPair {
             matrix,
             translation: block.references[usize::from(1 - self.leg)]?.translation?,
             filter: block.interpolation_filter?,
@@ -396,7 +407,7 @@ impl SamplePlan {
                 },
             },
             (Prediction::Masked, _) => BlendPlan::wedge(block, plane, point, sub, None)?,
-            (Prediction::Warp, super::WARP_AVERAGE) => mixed?.blend,
+            (Prediction::Warp, _) => mixed?.blend,
             (Prediction::Inter, CWP_EQUAL) => BlendPlan::EqualAverage,
             (Prediction::Inter, first)
                 if leg.is_some() && CWP_WEIGHTING_FACTOR.iter().any(|row| row.contains(&first)) =>
