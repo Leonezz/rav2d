@@ -2268,8 +2268,8 @@ pub struct ReconScratch {
     pub pal_idx_y: Box<[u8; 64 * 64]>,
     /// Compound mask (`t->scratch.seg_mask`). Kept across the 64x64 units of a
     /// wider block: each unit's luma `w_mask` writes its part of the
-    /// difference-weighted mask, and the chroma pass, run once with the last
-    /// unit, blends with the mask of the whole block.
+    /// difference-weighted mask for the chroma pass. A lossless block
+    /// consumes the mask immediately, one luma unit at a time.
     pub seg_mask: Vec<u8>,
 }
 
@@ -12445,6 +12445,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
     let motion_mode = unsafe { b.data.inter.motion_mode };
     let ss_hor = recon.frame.ss_hor;
     let ss_ver = recon.frame.ss_ver;
+    let lossless = recon.frame.seg_lossless[b.seg_id as usize] != 0;
 
     let refp0 = match recon.refp[ref0].clone() {
         Some(p) => p,
@@ -12606,13 +12607,17 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                 );
             }
             3 => {
-                // SEG: luma w_mask derives subsampled seg mask for chroma reuse.
-                // The stride and offset follow the whole block, so the 64x64
-                // units of a wider block each fill their own part (C
-                // `mask_stride` from `b->bs`).
-                let bs_w4 = BLOCK_DIMENSIONS[b.bs as u8 as usize][0] as i32;
-                let seg_mask_stride = imin(bs_w4 * 4 >> ss_hor, 64) as usize;
-                let mask_off = if imin(bw4, bh4) < 16 {
+                // §7.13.3.30. Pack the subsampled mask at the width of
+                // the consuming chroma prediction. Lossless reconstructs
+                // chroma immediately per luma unit. Only lossy units share
+                // a wider mask across calls in recon_b_inter_split.
+                let seg_mask_stride = if lossless {
+                    w >> ss_hor
+                } else {
+                    let bs_w4 = BLOCK_DIMENSIONS[b.bs as u8 as usize][0] as i32;
+                    imin(bs_w4 * 4 >> ss_hor, 64) as usize
+                };
+                let mask_off = if lossless || imin(bw4, bh4) < 16 {
                     0
                 } else {
                     ((by >> ss_ver) & 15) as usize * 4 * seg_mask_stride
@@ -12728,8 +12733,6 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         }
 
         // Luma residual (same walk as single-ref).
-        let seg_id = b.seg_id as usize;
-        let lossless = recon.frame.seg_lossless[seg_id] != 0;
         if lossless {
             let tx = if b.tx_size_ll != 0 {
                 crate::tables::MAX_TXFM_SIZE_FOR_BS[lbs as usize][3] as usize
@@ -13003,8 +13006,8 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     } else {
                         (&tmp1[0], &tmp0[0])
                     };
-                    // The mask of the whole block, written by the luma units.
-                    let mask_off = if imin(cbw4, cbh4) < 16 {
+                    // Immediate lossless calls use their own packed mask.
+                    let mask_off = if lossless || imin(cbw4, cbh4) < 16 {
                         0
                     } else {
                         ((cby >> ss_ver) & 15) as usize * 4 * cw
@@ -13081,8 +13084,6 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         let _ = cb_dim;
 
         // Chroma residual per uvtx TU (both planes + CCTX).
-        let seg_id = b.seg_id as usize;
-        let lossless = recon.frame.seg_lossless[seg_id] != 0;
         let uvtx = if lossless {
             0usize
         } else {

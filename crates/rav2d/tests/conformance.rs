@@ -3954,6 +3954,28 @@ fn bit_exact_split_scaled_prediction() {
     }
 }
 
+// AVM 1.0.0, --lossless=1, eight bits, --rawvideo --skip-film-grain.
+// In display order the centre frame uses a difference mask over 128-wide
+// leaves. Both adjacent frames predict from it. I420 clips the last
+// chroma footprint on both axes and also includes a 64x128 leaf.
+#[test]
+fn bit_exact_split_lossless_difference_masks() {
+    check_square_display(
+        "difference-lossless-420.obu",
+        191,
+        1,
+        5,
+        "54ad6b84eff8fb8476d51c831e161c29",
+    );
+    check_square_display(
+        "difference-lossless-422.obu",
+        128,
+        2,
+        5,
+        "0fe248c9e8e1a903e8fbc4605f1cccb2",
+    );
+}
+
 // AVM 1.0.0 --rawvideo --skip-film-grain. Two multi-slot refreshes
 // and out-of-order SEFs, short refreshes with sequence ID 15, then a
 // Switch that actually predicts from a downscaled bridge.
