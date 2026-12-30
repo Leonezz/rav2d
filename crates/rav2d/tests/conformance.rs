@@ -3921,6 +3921,39 @@ fn bit_exact_sb256_inter() {
     }
 }
 
+// AVM 1.0.0, --threads=1 --rawvideo --skip-film-grain --output-bit-depth=10.
+// The 128x128 -> 192x192 I422 stream has one 256x256 prediction clipped
+// at both edges. In I420 the middle picture uses a scaled and a native
+// reference in both a 128x128 and a 64x128 prediction. At 2/3 scale,
+// restarting the sampling grid after 64 samples changes the filter phase.
+#[test]
+fn bit_exact_split_scaled_prediction() {
+    for (name, count, digest) in [
+        (
+            "scaled-large-422.obu",
+            2,
+            "327e7b36a4288e2c1200cd77a00606b9",
+        ),
+        (
+            "scaled-large-pair.obu",
+            5,
+            "70b280fb1fc30e28f12051140591ba6a",
+        ),
+    ] {
+        for threads in [1, 4] {
+            let frames = decode_threaded_output(&data(name), threads, false, false);
+            assert_eq!(frames.len(), count, "{name}");
+            let mut hash = Md5::new();
+            for frame in &frames {
+                for plane in &frame.planes {
+                    hash.update(plane);
+                }
+            }
+            assert_eq!(hash.finish(), digest, "{name} with {threads} threads");
+        }
+    }
+}
+
 // AVM 1.0.0 --rawvideo --skip-film-grain. Two multi-slot refreshes
 // and out-of-order SEFs, short refreshes with sequence ID 15, then a
 // Switch that actually predicts from a downscaled bridge.

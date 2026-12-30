@@ -5252,6 +5252,10 @@ fn decode_b<BD: crate::pixel::BitDepth>(
                 a,
                 l,
                 &b,
+                InterOrigin {
+                    luma: [bx, by],
+                    chroma: [cbx, cby],
+                },
                 bx,
                 by,
                 cbx,
@@ -9335,6 +9339,10 @@ fn decode_b<BD: crate::pixel::BitDepth>(
             a,
             l,
             &b,
+            InterOrigin {
+                luma: [bx, by],
+                chroma: [cbx, cby],
+            },
             bx,
             by,
             cbx,
@@ -9968,6 +9976,7 @@ fn inter_mc_plane_8bpc<BD: crate::pixel::BitDepth>(
     pl: usize,
     bx: i32,
     by: i32,
+    origin: [i32; 2],
     bw4: i32,
     bh4: i32,
     mvx: i32,
@@ -9995,6 +10004,7 @@ fn inter_mc_plane_8bpc<BD: crate::pixel::BitDepth>(
             pl,
             bx,
             by,
+            origin,
             bw4,
             bh4,
             mvx,
@@ -10174,6 +10184,7 @@ fn inter_mc_plane_scaled<BD: crate::pixel::BitDepth>(
     pl: usize,
     bx: i32,
     by: i32,
+    origin: [i32; 2],
     bw4: i32,
     bh4: i32,
     mvx: i32,
@@ -10202,10 +10213,14 @@ fn inter_mc_plane_scaled<BD: crate::pixel::BitDepth>(
         None => return,
     };
 
-    let pos_x = scaled_start(bx * h_mul, mvx, plss_hor, svc[0].scale);
-    let pos_y = scaled_start(by * v_mul, mvy, plss_ver, svc[1].scale);
+    // AV2 §§7.13.3.17–18. Start is rounded once per prediction. A
+    // 64-sample kernel boundary must not restart the rounded step.
     let step_x = svc[0].step;
     let step_y = svc[1].step;
+    let pos_x = scaled_start(origin[0] * h_mul, mvx, plss_hor, svc[0].scale)
+        + (bx - origin[0]) * h_mul * step_x;
+    let pos_y = scaled_start(origin[1] * v_mul, mvy, plss_ver, svc[1].scale)
+        + (by - origin[1]) * v_mul * step_y;
 
     let left = pos_x >> 10;
     let top = pos_y >> 10;
@@ -10278,6 +10293,7 @@ fn inter_mc_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
     pl: usize,
     bx: i32,
     by: i32,
+    origin: [i32; 2],
     bw4: i32,
     bh4: i32,
     mvx: i32,
@@ -10300,6 +10316,7 @@ fn inter_mc_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
             pl,
             bx,
             by,
+            origin,
             bw4,
             bh4,
             mvx,
@@ -12349,6 +12366,7 @@ fn recon_b_inter_compound<BD: crate::pixel::BitDepth>(
     a: &mut BlockContext,
     l: &mut BlockContext,
     b: &Av2Block,
+    origin: InterOrigin,
     bx: i32,
     by: i32,
     cbx: i32,
@@ -12371,6 +12389,7 @@ fn recon_b_inter_compound<BD: crate::pixel::BitDepth>(
         a,
         l,
         b,
+        origin,
         bx,
         by,
         cbx,
@@ -12395,6 +12414,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
     a: &mut BlockContext,
     l: &mut BlockContext,
     b: &Av2Block,
+    origin: InterOrigin,
     bx: i32,
     by: i32,
     cbx: i32,
@@ -12542,6 +12562,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                         0,
                         bx,
                         by,
+                        origin.luma,
                         bw4,
                         bh4,
                         mvs[i].x,
@@ -12834,6 +12855,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                             pl,
                             s_cbx,
                             s_cby,
+                            [s_cbx, s_cby],
                             s_bw4,
                             s_bh4,
                             s_mv.x,
@@ -12872,6 +12894,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     pl,
                     cbx,
                     cby,
+                    origin.chroma,
                     cbw4,
                     cbh4,
                     mvs[0].x,
@@ -12937,6 +12960,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                             pl,
                             cbx,
                             cby,
+                            origin.chroma,
                             cbw4,
                             cbh4,
                             mvs[i].x,
@@ -14108,6 +14132,7 @@ fn recon_b_inter_tip<BD: crate::pixel::BitDepth>(
                             0,
                             bx + x,
                             by + y,
+                            [bx + x, by + y],
                             step,
                             step,
                             cx,
@@ -14329,6 +14354,7 @@ fn recon_b_inter_tip<BD: crate::pixel::BitDepth>(
                             1 + plane,
                             cbx + x,
                             cby + y,
+                            [cbx + x, cby + y],
                             rw4,
                             rh4,
                             unsafe { rmv.c.x },
@@ -14831,6 +14857,7 @@ fn inter_mc_plane_prep_at_8bpc<BD: crate::pixel::BitDepth>(
             pl,
             bx,
             by,
+            [bx, by],
             bw4,
             bh4,
             mvx,
@@ -15156,6 +15183,14 @@ fn mc_opfl_8bpc<BD: crate::pixel::BitDepth>(
     }
 }
 
+/// Prediction origins in 4x4 luma units. The reconstruction walk can
+/// split a single prediction into several smaller kernel calls.
+#[derive(Clone, Copy)]
+struct InterOrigin {
+    luma: [i32; 2],
+    chroma: [i32; 2],
+}
+
 /// Reconstruct a single-reference inter block (8bpc): motion-compensate luma +
 /// chroma from the reference picture (translational or warp-affine, dispatched
 /// on the block's motion_mode / derived warp params), then add the parsed
@@ -15169,6 +15204,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
     a: &mut BlockContext,
     l: &mut BlockContext,
     b: &Av2Block,
+    origin: InterOrigin,
     bx: i32,
     by: i32,
     cbx: i32,
@@ -15224,8 +15260,8 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
             // itself, so it is only ever entered at the `Both` top level.
             debug_assert!(chroma_stage == ChromaPhase::Both);
             return recon_b_inter_split(
-                recon, msac, cdf_m, a, l, b, bx, by, cbx, cby, lbs, cbs, has_luma, has_chroma, fi,
-                bs0, bw4_0, bh4_0,
+                recon, msac, cdf_m, a, l, b, origin, bx, by, cbx, cby, lbs, cbs, has_luma,
+                has_chroma, fi, bs0, bw4_0, bh4_0,
             );
         }
     }
@@ -15248,6 +15284,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
             a,
             l,
             b,
+            origin,
             bx,
             by,
             cbx,
@@ -15364,6 +15401,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 0,
                 bx,
                 by,
+                origin.luma,
                 bw4,
                 bh4,
                 mv.x,
@@ -15548,6 +15586,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                             pl,
                             s_cbx,
                             s_cby,
+                            [s_cbx, s_cby],
                             s_bw4,
                             s_bh4,
                             s_mv.x,
@@ -15613,6 +15652,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                     pl,
                     cbx,
                     cby,
+                    origin.chroma,
                     cbw4,
                     cbh4,
                     mv.x,
@@ -15752,6 +15792,7 @@ fn recon_b_inter_split<BD: crate::pixel::BitDepth>(
     a: &mut BlockContext,
     l: &mut BlockContext,
     b: &Av2Block,
+    origin: InterOrigin,
     bx: i32,
     by: i32,
     cbx: i32,
@@ -15855,6 +15896,7 @@ fn recon_b_inter_split<BD: crate::pixel::BitDepth>(
                 a,
                 l,
                 b,
+                origin,
                 sub_bx,
                 sub_by,
                 sub_cbx,

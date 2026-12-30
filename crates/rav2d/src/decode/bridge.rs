@@ -258,6 +258,7 @@ fn predict_planes<BD: BitDepth>(fc: &mut FrameContext, bd: BD) -> Result<(), ()>
                         pl,
                         bx,
                         by,
+                        [bx, by],
                         bw,
                         bh,
                         0,
