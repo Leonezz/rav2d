@@ -101,7 +101,7 @@ impl BlockMap {
         self.warp_at(plane, x, y, None)
     }
 
-    /// Two observed global warps with equal averaging. Each leg can use
+    /// Two observed global or local warps with equal averaging. Each leg can use
     /// a different matrix, kernel and grid. Use [AffinePlan::prepare] for
     /// both in list order, then [PreparedSample::combine] once per sample.
     pub fn compound_affine_at(

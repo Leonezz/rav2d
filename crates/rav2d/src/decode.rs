@@ -12324,12 +12324,20 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         && warp_use == [false; 2]
         && motion_mode == MotionMode::Translation as u8
         && recon.coef_source != CoefSource::Consume;
+    // §5.20.7.14: both NEW_NEWMV references have their own local fit.
+    // Only expose the pair if both actually dispatched to warp MC.
+    #[cfg(feature = "block-map")]
+    let local_pair = inter_mode == CompInterPredMode::NewMvNewMv as u8
+        && motion_mode == MotionMode::WarpCausal as u8
+        && refs[0] != refs[1]
+        && warp_use == [true; 2];
     #[cfg(feature = "block-map")]
     let trace_warp = recon.coef_source != CoefSource::Consume
         && !is_opfl
-        && inter_mode == CompInterPredMode::GlobalMvGlobalMv as u8
-        && motion_mode == MotionMode::Translation as u8
-        && warp_use.contains(&true)
+        && (local_pair
+            || (inter_mode == CompInterPredMode::GlobalMvGlobalMv as u8
+                && motion_mode == MotionMode::Translation as u8
+                && warp_use.contains(&true)))
         && comp_type == crate::levels::CompInterType::Avg as u8
         && cwp_idx == i32::from(CWP_EQUAL)
         && recon
@@ -12385,7 +12393,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     );
                     #[cfg(feature = "block-map")]
                     if warp_pair && let Some((capture, _)) = &mut recon.capture {
-                        warp_pair = capture.warp(i, &warp_mat[i], false, 0, _affine, lbs);
+                        warp_pair = capture.warp(i, &warp_mat[i], local_pair, 0, _affine, lbs);
                     }
                 } else {
                     inter_mc_plane_prep_8bpc(
@@ -12791,7 +12799,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                         );
                         #[cfg(feature = "block-map")]
                         if warp_pair && let Some((capture, _)) = &mut recon.capture {
-                            warp_pair = capture.warp(i, &warp_mat[i], false, 1, _affine, cbs);
+                            warp_pair = capture.warp(i, &warp_mat[i], local_pair, 1, _affine, cbs);
                         }
                     } else {
                         inter_mc_plane_prep_8bpc(

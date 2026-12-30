@@ -564,7 +564,7 @@ impl Builder {
             let bytes = self
                 .max_block_bytes
                 .saturating_sub(blocks.capacity().max(index + 1) * size_of::<Block>());
-            // GLOBAL_GLOBALMV uses a minimum 8x8 leaf, so the existing
+            // Both global and local warp pairs require at least 8x8, so the
             // one-entry-per-4x4-cell upper bound still holds.
             for (list, model) in models.into_iter().enumerate() {
                 let Some(model) = model else { continue };

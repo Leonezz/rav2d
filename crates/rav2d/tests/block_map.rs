@@ -543,6 +543,69 @@ fn compound_warp_keeps_two_actual_kernels_and_one_final_rounding() {
 }
 
 #[test]
+fn compound_local_warp_uses_both_fitted_models_only_where_observed() {
+    // AVM 1.0.0, five rotating 64x64 I420 frames, QP 96. The hidden
+    // frame with hint 2 takes local models from references 0 and 4.
+    let data = include_bytes!("data/local-compound-warp.obu");
+    let mut d = decoder(data, 1, true);
+    let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
+    let (output, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    assert_eq!(
+        refs.each_ref()
+            .map(|p| p.frame_hdr.as_ref().unwrap().frame_offset),
+        [0, 4]
+    );
+    assert_eq!(output.frame_hdr.as_ref().unwrap().frame_offset, 2);
+    let map = map.unwrap();
+    // AVM output and the two list-ordered MC buffers before averaging.
+    // At Y(33,0), separately rounding both predictions would give 175.
+    for (plane, x, q4, value) in [
+        (0, 32, [2647, 2836], 171),
+        (0, 33, [2667, 2911], 174),
+        (1, 16, [1436, 1406], 89),
+        (2, 16, [2511, 2321], 151),
+    ] {
+        let (leaf, plans) = map.compound_affine_at(plane, x, 0).unwrap();
+        assert_eq!(
+            plans.map(|p| p.matrix()),
+            [
+                [100800, -74880, 65088, -2688, 3008, 64960],
+                [-95808, 78848, 65856, 2688, -3008, 65984],
+            ]
+        );
+        assert!(map.affine_at(plane, x, 0).is_none());
+        assert!(map.mixed_affine_at(plane, x, 0).is_none());
+        let [a, b] = [0, 1].map(|i| {
+            let r = leaf.references[i].unwrap();
+            assert_eq!((r.ref_idx, r.slot), (i as u8, i as u8));
+            assert!(r.translation.is_none());
+            let plan = plans[i];
+            assert_eq!(plan.ref_list(), Some(i as u8));
+            assert_eq!(plan.source(), AffineSource::Local);
+            let prepared = plan
+                .prepare(|t| read_sample(&refs[i], plane, t.at.0, t.at.1))
+                .unwrap();
+            assert_eq!(prepared.interpolated(), q4[i]);
+            prepared
+        });
+        assert_eq!(a.combine(b).unwrap().value, value);
+        assert_eq!(read_sample(&output, plane, x, 0), Some(value));
+        assert_eq!(b.combine(a), None);
+    }
+    // The adjacent NEW_NEWMV blocks use plain translation on the left
+    // and a local warp with a coded residual on the right.
+    let residual = map.at(48, 0).unwrap();
+    assert_eq!(residual.prediction, Prediction::Warp);
+    assert!(!residual.skip_txfm);
+    assert!(map.compound_at(0, 16, 0).is_some());
+    for plane in 0..3 {
+        let shift = usize::from(plane != 0);
+        assert_eq!(map.compound_affine_at(plane, 16 >> shift, 0), None);
+        assert_eq!(map.compound_affine_at(plane, 48 >> shift, 0), None);
+    }
+}
+
+#[test]
 fn compound_warp_preserves_aliases_and_rejects_residuals() {
     let mut d = decoder(include_bytes!("data/global-warp-derived-444.obu"), 1, true);
     let reference = d.get_picture().unwrap();
