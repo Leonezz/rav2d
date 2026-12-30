@@ -3998,6 +3998,19 @@ fn bit_exact_global_warp_shear() {
     );
 }
 
+// AVM 1.0.0 --rawvideo --skip-film-grain --output-bit-depth=10.
+// §7.12.2.14. At (144,176) the 16x16 NEWMV+NEWMV block combines two
+// candidates next to global warps. The subsequent 16x8 NEAR+NEW blocks at
+// (160,184) and (176,184) reuse the resulting motion in the same picture.
+#[test]
+fn bit_exact_global_warp_derived_pair() {
+    let stream = include_bytes!("data/global-warp-derived-444.obu");
+    assert_eq!(
+        output_md5(&[stream], true).unwrap(),
+        "0ac7209b58d86690abbbbb06f7bde882"
+    );
+}
+
 // AVM 1.0.0 --rawvideo --skip-film-grain. Two multi-slot refreshes
 // and out-of-order SEFs, short refreshes with sequence ID 15, then a
 // Switch that actually predicts from a downscaled bridge.

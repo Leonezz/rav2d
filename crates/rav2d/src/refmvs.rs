@@ -1583,6 +1583,14 @@ pub fn add_spatial_candidate(
             return;
         }
         let nc = (unsafe { r#ref.r[ns as usize] } != unsafe { b.r#ref.r[0] }) as usize;
+        // §7.12.2.14. Use the same get_mv result in the derived pair and
+        // in SingleMv. Global motion is evaluated for the current list and
+        // block, not at the neighbouring block's projected subblock.
+        let matched_mv = if b.mf & 1 != 0 && unsafe { gmv[ns as usize].c.y } != INVALID_MV {
+            gmv[ns as usize]
+        } else {
+            b.mv[nc]
+        };
         let mut oidx = 0;
         while oidx < st.sngl_cnt as usize {
             if unsafe { r#ref.r[1 - ns as usize] } == st.sngl[oidx].r#ref as i8 {
@@ -1592,7 +1600,7 @@ pub fn add_spatial_candidate(
         }
         if oidx < st.sngl_cnt as usize {
             let mut cand_mv = [Mv::default(); 2];
-            cand_mv[ns as usize] = b.mv[nc];
+            cand_mv[ns as usize] = matched_mv;
             cand_mv[1 - ns as usize] = st.sngl[oidx].mv;
             add_candidate_comp(
                 &mut st.dr,
@@ -1605,17 +1613,12 @@ pub fn add_spatial_candidate(
                 2,
             );
         }
-        let cand_mv = if b.mf & 1 != 0 && unsafe { gmv[nc].c.y } != INVALID_MV {
-            gmv[ns as usize]
-        } else {
-            b.mv[nc]
-        };
         add_candidate_c2s(
             &mut st.sngl,
             &mut st.sngl_cnt,
             4,
             (unsafe { b.r#ref.r[nc] }) as u8,
-            cand_mv,
+            matched_mv,
             &mut st.sngl_iter_cntr,
             2,
         );
