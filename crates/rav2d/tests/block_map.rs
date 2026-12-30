@@ -473,6 +473,7 @@ fn compound_warp_keeps_two_actual_kernels_and_one_final_rounding() {
             assert!(r.translation.is_none() && !r.scaled);
             let p = plans[i];
             assert_eq!(p.source(), AffineSource::Global);
+            assert_eq!(p.current_size(), p.reference_size());
             assert_eq!(p.ref_list(), Some(i as u8));
             assert_eq!(p.predict(|_| unreachable!()), None);
             assert_eq!(p.prepare(|_| Some(256)), None);
@@ -742,6 +743,8 @@ fn scaled_extended_warp_uses_the_reference_grid_and_carries_the_integer_phase() 
         let (plan, taps) = affine_sample(&map, &reference, &output, at, value);
         assert_eq!(plan.source(), AffineSource::Global);
         assert_eq!(plan.unit_origin(), [at.1, at.2]);
+        assert_eq!(plan.current_size(), [144; 2]);
+        assert_eq!(plan.reference_size(), [128; 2]);
         assert_eq!(
             plan.reference_extent(),
             [if at.0 == 0 { 128 } else { 64 }; 2]

@@ -255,6 +255,8 @@ impl BlockMap {
             AffinePlan {
                 source: model.source,
                 matrix: model.matrix,
+                current,
+                reference,
                 unit,
                 extent,
                 origin,
@@ -288,6 +290,8 @@ enum Projection {
 pub struct AffinePlan {
     source: AffineSource,
     matrix: [i32; 6],
+    current: [u32; 2],
+    reference: [u32; 2],
     unit: [u32; 2],
     extent: [u32; 2],
     origin: [i32; 2],
@@ -329,6 +333,16 @@ impl AffinePlan {
     /// Origin of this 8x8 or 4x4 prediction unit in coded component samples.
     pub fn unit_origin(&self) -> [u32; 2] {
         self.unit
+    }
+
+    /// Coded luma dimensions before padding or chroma subsampling.
+    pub fn current_size(&self) -> [u32; 2] {
+        self.current
+    }
+
+    /// Reference luma dimensions used to derive the sampling step, before padding.
+    pub fn reference_size(&self) -> [u32; 2] {
+        self.reference
     }
 
     /// Reference plane dimensions including decoded MI padding.
@@ -538,6 +552,8 @@ fn extended_rounding_and_collapsed_edges_select_actual_rows() {
         let plan = AffinePlan {
             source: AffineSource::Local,
             matrix: *warp.mat,
+            current: [8; 2],
+            reference: [8; 2],
             unit: [0; 2],
             extent: [8; 2],
             origin: [-32, 32],
