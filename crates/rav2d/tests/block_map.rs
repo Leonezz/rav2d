@@ -1,8 +1,8 @@
 #![cfg(feature = "block-map")]
 
 use rav2d::block_map::{
-    BlockMap, BlockMapError, BlockReference, CompoundBlend, FilterMode, Prediction, SamplePlan,
-    SampleTap, Translation,
+    AffinePlan, AffineSource, BlockMap, BlockMapError, BlockReference, CompoundBlend, FilterMode,
+    Prediction, SamplePlan, SampleTap, Translation,
 };
 use rav2d::{Data, Decoder, Picture, Rav2dError, Settings};
 
@@ -284,6 +284,149 @@ fn inferred_bru_leaves_are_distinct_from_a_whole_frame_copy() {
         assert_eq!(map.unwrap_err(), BlockMapError::Unsupported);
     }
     assert_eq!(next(&mut inactive).blocks().len(), 6);
+}
+
+fn affine_sample(
+    map: &BlockMap,
+    reference: &Picture,
+    output: &Picture,
+    (plane, x, y): (usize, u32, u32),
+    expected: u16,
+) -> (AffinePlan, Vec<SampleTap>) {
+    let (b, plan) = map.affine_at(plane, x, y).unwrap();
+    assert_eq!(b.prediction, Prediction::Warp);
+    assert!(b.skip_txfm && b.references[1].is_none());
+    assert!(b.references[0].unwrap().translation.is_none());
+    assert!(map.sample_at(plane, x, y).is_none());
+    let mut taps = Vec::new();
+    let got = plan.predict(|tap| {
+        taps.push(tap);
+        read_sample(reference, plane, tap.at.0, tap.at.1)
+    });
+    assert_eq!(got, Some(expected));
+    assert_eq!(got, read_sample(output, plane, x, y));
+    assert_eq!(plan.tap_count(), 64);
+    assert_eq!(taps.len(), plan.tap_count());
+    (plan, taps)
+}
+
+#[test]
+fn local_affine_follows_the_selected_model_and_each_component_unit() {
+    // Two 128x128 I420 frames from AVM 1.0.0. Rotate (x-64,y-64) by
+    // frame*23/1024 radians, using luma coordinates, to get (u,v).
+    // Plane p is round(128+35*sin(.224u+.135v+p)+25*cos(.133u-.192v+p)
+    // +15*sin(.534u+.036v+p)+7*cos(.089u+.653v+p)).
+    // avmenc --obu --passes=1 --threads=1 --limit=2 --cpu-used=5
+    // --lag-in-frames=0 --kf-max-dist=99 --i420 --profile=0 --width=128
+    // --height=128 --input-chroma-subsampling-x=1 --input-chroma-subsampling-y=1
+    // --bit-depth=8 --input-bit-depth=8 --end-usage=q --qp=136 --sb-size=128
+    // --min-partition-size=8 --max-partition-size=128. Disable tip, bawp,
+    // deblocking, cdef, gdf, ccso, restoration, interintra-comp, opfl-refine,
+    // refinemv and global-motion. Constants below are AVM output samples.
+    let data = include_bytes!("data/local-warp.obu");
+    let mut d = decoder(data, 1, true);
+    let reference = d.get_picture().unwrap();
+    let (output, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    let map = map.unwrap();
+    let (plan, taps) = affine_sample(&map, &reference, &output, (0, 0, 0), 139);
+    assert_eq!(plan.source(), AffineSource::Local);
+    assert_eq!(plan.matrix(), [89088, -80896, 65536, -1024, 1024, 65536]);
+    assert_eq!(plan.shear(), [0, -1024, 1024, 0]);
+    assert_eq!(plan.reference_extent(), [128, 128]);
+    assert_eq!(
+        taps[0],
+        SampleTap {
+            at: (0, 0),
+            extended_from: Some((-2, -5)),
+            weights: [-2, -1]
+        }
+    );
+    // Horizontal phase changes row-by-row, even on the repeated edge.
+    assert_eq!(taps[3].weights, [94, -1]);
+    assert_eq!(taps[59].weights, [108, -2]);
+    assert_eq!(plan.predict(|_| Some(256)), None);
+    for (x, y, values) in [
+        (0, 0, [139, 123, 108]),
+        (63, 65, [148, 166, 167]),
+        (64, 65, [162, 189, 165]),
+        (127, 127, [87, 56, 70]),
+    ] {
+        for (plane, value) in values.into_iter().enumerate() {
+            let sub = usize::from(plane != 0);
+            let at = (plane, x >> sub, y >> sub);
+            let (plan, taps) = affine_sample(&map, &reference, &output, at, value);
+            assert_eq!(plan.unit_origin(), [at.1 & !7, at.2 & !7]);
+            assert_eq!(plan.reference_extent(), [128 >> sub; 2]);
+            if y == 65 {
+                assert_eq!(plan.shear(), [0, -1536, 1536, 64]);
+                assert_eq!(taps[0].weights, [0, 0]);
+                assert_eq!(
+                    plan.predict(|t| (!t.weights.contains(&0)).then_some(1)),
+                    None
+                );
+            }
+        }
+    }
+    assert!(!map.at(112, 0).unwrap().skip_txfm);
+    assert!(map.affine_at(0, 112, 0).is_none());
+    assert!(map.affine_at(1, 56, 0).is_none());
+    assert!(map.affine_at(2, 64, 0).is_none());
+    assert!(map.affine_at(3, 0, 0).is_none());
+
+    // The budget must cover the sparse model table as well as the cells
+    // and leaves. Failure must not affect pixels or the next decode.
+    let mut d = decoder(data, 4, true);
+    d.get_picture().unwrap();
+    let limit = 32 * 32 * size_of::<u32>() + 16 * size_of::<rav2d::block_map::Block>() + 256;
+    let (pic, err) = d.get_picture_with_blocks(limit).unwrap();
+    same_pixels(&pic, &output);
+    assert_eq!(err.unwrap_err(), BlockMapError::BudgetExceeded);
+    d.flush();
+    d.send_data(Some(Data::wrap(data.to_vec()))).unwrap();
+    d.get_picture().unwrap();
+    let (pic, again) = d.get_picture_with_blocks(map.retained_bytes()).unwrap();
+    same_pixels(&pic, &output);
+    assert_eq!(again.unwrap(), map);
+}
+
+#[test]
+fn global_affine_respects_the_component_dispatch_and_high_bit_depth() {
+    let mut d = decoder(include_bytes!("data/global-warp.obu"), 1, true);
+    d.get_picture().unwrap();
+    let reference = d.get_picture().unwrap();
+    let (output, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    let map = map.unwrap();
+    assert_eq!(map.at(24, 80).unwrap().references[0].unwrap().slot, 1);
+    let (plan, _) = affine_sample(&map, &reference, &output, (0, 24, 80), 162);
+    assert_eq!(plan.source(), AffineSource::Global);
+    assert_eq!(plan.shear(), [0, -1856, 1856, 64]);
+    // An 8x32 luma block takes the affine path. Its 4x16 chroma planes
+    // take the extended path. The neighbouring 32x64 block uses both.
+    for plane in 1..3 {
+        assert!(map.affine_at(plane, 12, 40).is_none());
+    }
+    for (at, value) in [((0, 32, 64), 162), ((1, 16, 32), 151), ((2, 16, 32), 128)] {
+        let (other, _) = affine_sample(&map, &reference, &output, at, value);
+        assert_eq!(other.matrix(), plan.matrix());
+    }
+    assert!(map.at(0, 8).unwrap().references[1].is_some());
+    assert!(map.affine_at(0, 0, 8).is_none());
+    let mut d = decoder(include_bytes!("data/global-warp-scaled.obu"), 1, true);
+    d.get_picture().unwrap();
+    let map = next(&mut d);
+    assert!(map.at(64, 16).unwrap().references[0].unwrap().scaled);
+    assert!(map.affine_at(0, 64, 16).is_none());
+    assert!(map.affine_at(1, 32, 8).is_none());
+
+    let mut d = decoder(include_bytes!("data/global-warp-derived-444.obu"), 1, true);
+    let reference = d.get_picture().unwrap();
+    let (output, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    let map = map.unwrap();
+    for (plane, value) in [341, 535, 720].into_iter().enumerate() {
+        let (plan, _) = affine_sample(&map, &reference, &output, (plane, 64, 64), value);
+        assert_eq!(plan.reference_extent(), [192; 2]);
+        assert_eq!(plan.predict(|_| Some(1024)), None);
+    }
 }
 
 #[test]

@@ -12,8 +12,10 @@ use crate::levels::{
 use std::fmt;
 use std::sync::Arc;
 
+mod affine;
 mod sample;
 pub use crate::headers::FilterMode;
+pub use affine::{AffinePlan, AffineSource};
 pub use sample::{
     CompoundBlend, CompoundSample, PreparedSample, SamplePlan, SampleTap, ScaledGrid,
 };
@@ -119,6 +121,8 @@ struct Storage {
     stride: usize,
     cells: Vec<u32>,
     blocks: Vec<Block>,
+    // Sparse, in leaf order. Translation-only frames need no models.
+    affine: Vec<(u32, affine::Model)>,
     // Unpadded luma sizes for scaled references. Charged once in FIXED_BYTES.
     scaled_sizes: [[u32; 2]; REFS_PER_FRAME],
 }
@@ -232,6 +236,18 @@ impl BlockMap {
         y: u32,
         leg: Option<u8>,
     ) -> Option<(&Block, SamplePlan, bool)> {
+        let (block, sub, masked, _) = self.observed(plane, x, y, leg)?;
+        let plan = SamplePlan::new(self, block, plane, [x, y], sub, leg)?;
+        Some((block, plan, masked))
+    }
+
+    fn observed(
+        &self,
+        plane: usize,
+        x: u32,
+        y: u32,
+        leg: Option<u8>,
+    ) -> Option<(&Block, [i32; 2], bool, u32)> {
         let s = self.sampling;
         if plane >= 3 || s.unfiltered & (1 << plane) == 0 {
             return None;
@@ -255,16 +271,16 @@ impl BlockMap {
         {
             return None;
         }
-        let plan = SamplePlan::new(self, block, plane, [x, y], [sx, sy], leg)?;
-        Some((block, plan, masked))
+        Some((block, [sx, sy], masked, address & INDEX_MASK))
     }
 
-    /// Shared allocation in bytes, including both vector capacities and Arc
+    /// Shared allocation in bytes, including all vector capacities and Arc
     /// counters, excluding allocator overhead. Charge once across clones.
     pub fn retained_bytes(&self) -> usize {
         FIXED_BYTES
             + self.storage.cells.capacity() * size_of::<u32>()
             + self.storage.blocks.capacity() * size_of::<Block>()
+            + self.storage.affine.capacity() * size_of::<(u32, affine::Model)>()
     }
 }
 
@@ -277,10 +293,11 @@ pub(crate) struct Capture(Result<Builder, BlockMapError>);
 
 struct Builder {
     storage: Storage,
-    max_blocks: usize,
+    max_block_bytes: usize,
+    model: Option<affine::Model>,
     global_warp: [u8; REFS_PER_FRAME],
     sampling: Sampling,
-    translation: McUnits,
+    units: McUnits,
 }
 
 // Each plane can choose a different blend for each kernel call. Stage
@@ -322,14 +339,14 @@ impl Capture {
         Self(Builder::new(fc, max_bytes, grain))
     }
 
-    pub(crate) fn translation_luma(&mut self, [ox, oy]: [i32; 2], bx: i32, by: i32, masked: bool) {
+    pub(crate) fn record_luma(&mut self, [ox, oy]: [i32; 2], bx: i32, by: i32, masked: bool) {
         if let Ok(builder) = &mut self.0 {
-            builder.translation.luma[masked as usize] |=
+            builder.units.luma[masked as usize] |=
                 McUnits::bit((bx - ox) as usize, (by - oy) as usize);
         }
     }
 
-    pub(crate) fn translation_chroma(
+    pub(crate) fn record_chroma(
         &mut self,
         [ox, oy]: [i32; 2],
         [bx, by, bw, bh]: [i32; 4],
@@ -339,7 +356,7 @@ impl Capture {
         let Ok(builder) = &mut self.0 else { return };
         for y in (0..bh).step_by(UNIT_MI) {
             for x in (0..bw).step_by(UNIT_MI) {
-                builder.translation.chroma[masked as usize] |=
+                builder.units.chroma[masked as usize] |=
                     McUnits::bit((bx - ox + x) as usize, (by - oy + y) as usize);
             }
         }
@@ -361,7 +378,7 @@ impl Capture {
     ) {
         let Ok(builder) = &mut self.0 else { return };
         if !same_chroma_leaf {
-            builder.translation.chroma = [0; 2];
+            builder.units.chroma = [0; 2];
         }
         if bx < 0 || by < 0 || bw <= 0 || bh <= 0 || b.seg_id as usize >= MAX_SEGMENTS {
             self.0 = Err(BlockMapError::Inconsistent);
@@ -411,6 +428,32 @@ impl Capture {
     }
 }
 
+// All retained vectors share the same hard cap. Charge capacity rather
+// than length and bound even the first growth by the 4x4 grid.
+fn reserve_next<T>(
+    entries: &mut Vec<T>,
+    bytes: usize,
+    count: usize,
+    initial: usize,
+) -> Result<(), BlockMapError> {
+    use BlockMapError::BudgetExceeded;
+    let max = count.min(bytes / size_of::<T>());
+    let n = entries.len();
+    if n >= max {
+        return Err(BudgetExceeded);
+    }
+    if n == entries.capacity() {
+        let target = (n * 2).max(initial).min(max);
+        entries
+            .try_reserve_exact(target - n)
+            .map_err(|_| BudgetExceeded)?;
+        if entries.capacity() > max {
+            return Err(BudgetExceeded);
+        }
+    }
+    Ok(())
+}
+
 impl Builder {
     fn new(fc: &FrameContext, max_bytes: usize, grain: bool) -> Result<Self, BlockMapError> {
         use BlockMapError::{BudgetExceeded, Inconsistent};
@@ -431,10 +474,8 @@ impl Builder {
         }
         let mut cells = Vec::new();
         cells.try_reserve_exact(count).map_err(|_| BudgetExceeded)?;
-        let max_blocks = (bytes.saturating_sub(cells.capacity() * size_of::<u32>())
-            / size_of::<Block>())
-        .min(count);
-        if max_blocks == 0 {
+        let max_block_bytes = bytes.saturating_sub(cells.capacity() * size_of::<u32>());
+        if max_block_bytes < size_of::<Block>() {
             return Err(BudgetExceeded);
         }
         cells.resize(count, EMPTY);
@@ -468,9 +509,11 @@ impl Builder {
                 stride,
                 cells,
                 blocks: Vec::new(),
+                affine: Vec::new(),
                 scaled_sizes,
             },
-            max_blocks,
+            max_block_bytes,
+            model: None,
             global_warp: fc.gmv_warp_allowed,
             sampling: Sampling {
                 bit_depth: fc.cur_pic.p.bpc as u8,
@@ -480,17 +523,18 @@ impl Builder {
                     | unfiltered(1, header.deblock.level_u == 0)
                     | unfiltered(2, header.deblock.level_v == 0),
             },
-            translation: McUnits::default(),
+            units: McUnits::default(),
         })
     }
 
     fn push(&mut self, block: Block) -> Result<(), BlockMapError> {
-        use BlockMapError::{BudgetExceeded, Inconsistent};
+        use BlockMapError::Inconsistent;
 
         let Storage {
             stride,
             cells,
             blocks,
+            affine,
             ..
         } = &mut self.storage;
         let col = block.x as usize / 4;
@@ -500,24 +544,31 @@ impl Builder {
             return Err(Inconsistent);
         }
         let index = blocks.len();
-        if index == blocks.capacity() {
-            if index >= self.max_blocks {
-                return Err(BudgetExceeded);
-            }
-            let target = (index * 2).max(16).min(self.max_blocks);
-            blocks
-                .try_reserve_exact(target - index)
-                .map_err(|_| BudgetExceeded)?;
-            if blocks.capacity() > self.max_blocks {
-                return Err(BudgetExceeded);
-            }
-        }
-
-        let translation = std::mem::take(&mut self.translation);
-        let eligible = block.skip_txfm
-            && matches!(block.prediction, Prediction::Inter | Prediction::Masked)
+        let units = std::mem::take(&mut self.units);
+        let model = self.model.take();
+        let mut eligible = block.skip_txfm
             && block.references[0].is_some()
             && block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
+        if eligible
+            && block.prediction == Prediction::Warp
+            && block.references[1].is_none()
+            && block.references[0].is_some_and(|r| !r.scaled)
+            && let Some(model) = model
+            && ((units.luma[0] != 0 && self.sampling.unfiltered & 1 != 0)
+                || (units.chroma[0] != 0 && self.sampling.unfiltered & 6 != 0))
+        {
+            let bytes = self
+                .max_block_bytes
+                .saturating_sub(blocks.capacity().max(index + 1) * size_of::<Block>());
+            reserve_next(affine, bytes, cells.len(), 1)?;
+            affine.push((index as u32, model));
+        } else {
+            eligible &= matches!(block.prediction, Prediction::Inter | Prediction::Masked);
+        }
+        let bytes = self
+            .max_block_bytes
+            .saturating_sub(affine.capacity() * size_of::<(u32, affine::Model)>());
+        reserve_next(blocks, bytes, cells.len(), 16)?;
         // Retain the actual leaf dimensions, clipping only the 4x4 lookup grid.
         let end = (col + block.width as usize / 4).min(*stride);
         for y in row..(row + block.height as usize / 4).min(rows) {
@@ -528,7 +579,7 @@ impl Builder {
             }
             for (i, chunk) in span.chunks_mut(UNIT_MI).enumerate() {
                 let flags = if eligible {
-                    translation.flags(i * UNIT_MI, y - row)
+                    units.flags(i * UNIT_MI, y - row)
                 } else {
                     0
                 };
@@ -624,7 +675,7 @@ impl Block {
         let wedge = inter.comp_type == CompInterType::Wedge as u8;
         let masked = self.prediction == Masked
             && (wedge || builder.sampling.unfiltered & 1 != 0)
-            && builder.translation.luma[0] != 0
+            && builder.units.luma[0] != 0
             && self.skip_txfm
             && self.references[1].is_some()
             // §5.20.7.16. Wedge_Bits is zero on split leaves, where

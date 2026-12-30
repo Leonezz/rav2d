@@ -10479,6 +10479,28 @@ pub(crate) fn ref_axis_extent(size: i32, sub: i32) -> i32 {
     ((size + 7) & !7) >> sub
 }
 
+/// §7.13.3.19. Project an 8x8 unit centre (in luma coordinates) and
+/// return its component-grid origin and reduced filter phases.
+#[inline]
+pub(crate) fn affine_grid(
+    mat: &[i32; 6],
+    abcd: &[i16; 4],
+    [x, y]: [i32; 2],
+    [sx, sy]: [i32; 2],
+) -> ([i32; 2], [i32; 2]) {
+    let project = |a: i32, b: i32, offset: i32, sub: i32| {
+        (i64::from(a) * i64::from(x) + i64::from(b) * i64::from(y) + i64::from(offset)) >> sub
+    };
+    let mvx = project(mat[2], mat[3], mat[0], sx);
+    let mvy = project(mat[4], mat[5], mat[1], sy);
+    let dx = (mvx >> 16) as i32 - 4;
+    let dy = (mvy >> 16) as i32 - 4;
+    let [alpha, beta, gamma, delta] = abcd.map(i32::from);
+    let mx = (((mvx as i32) & 0xffff) - alpha * 4 - beta * 7) & !0x3f;
+    let my = (((mvy as i32) & 0xffff) - gamma * 4 - delta * 4) & !0x3f;
+    ([dx, dy], [mx, my])
+}
+
 /// 8x8 affine kernel for unscaled references. Smaller blocks, scaled
 /// references and matrices outside the shear limits use the extended filter.
 #[allow(clippy::too_many_arguments)]
@@ -10521,20 +10543,11 @@ fn warp_affine_plane_8bpc<BD: crate::pixel::BitDepth>(
     let mut y = 0;
     while y < blk_h {
         let src_y = by * 4 + ((y + 4) << plss_ver);
-        let mat3_y = mat[3] as i64 * src_y as i64 + mat[0] as i64;
-        let mat5_y = mat[5] as i64 * src_y as i64 + mat[1] as i64;
         let mut x = 0;
         while x < blk_w {
             let src_x = bx * 4 + ((x + 4) << plss_hor);
-            let mvx = (mat[2] as i64 * src_x as i64 + mat3_y) >> plss_hor;
-            let mvy = (mat[4] as i64 * src_x as i64 + mat5_y) >> plss_ver;
-
-            let dx = (mvx >> 16) as i32 - 4;
-            let mx =
-                (((mvx as i32) & 0xffff) - wmp.abcd[0] as i32 * 4 - wmp.abcd[1] as i32 * 7) & !0x3f;
-            let dy = (mvy >> 16) as i32 - 4;
-            let my =
-                (((mvy as i32) & 0xffff) - wmp.abcd[2] as i32 * 4 - wmp.abcd[3] as i32 * 4) & !0x3f;
+            let ([dx, dy], [mx, my]) =
+                affine_grid(mat, &abcd, [src_x, src_y], [plss_hor, plss_ver]);
 
             let (src, src_off, src_stride): (&[BD::Pixel], usize, usize) =
                 if dx < 3 || dx + 8 + 4 > width || dy < 3 || dy + 8 + 4 > height {
@@ -10929,20 +10942,11 @@ fn warp_affine_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
     let mut y = 0;
     while y < blk_h {
         let src_y = by * 4 + ((y + 4) << plss_ver);
-        let mat3_y = mat[3] as i64 * src_y as i64 + mat[0] as i64;
-        let mat5_y = mat[5] as i64 * src_y as i64 + mat[1] as i64;
         let mut x = 0;
         while x < blk_w {
             let src_x = bx * 4 + ((x + 4) << plss_hor);
-            let mvx = (mat[2] as i64 * src_x as i64 + mat3_y) >> plss_hor;
-            let mvy = (mat[4] as i64 * src_x as i64 + mat5_y) >> plss_ver;
-
-            let dx = (mvx >> 16) as i32 - 4;
-            let mx =
-                (((mvx as i32) & 0xffff) - wmp.abcd[0] as i32 * 4 - wmp.abcd[1] as i32 * 7) & !0x3f;
-            let dy = (mvy >> 16) as i32 - 4;
-            let my =
-                (((mvy as i32) & 0xffff) - wmp.abcd[2] as i32 * 4 - wmp.abcd[3] as i32 * 4) & !0x3f;
+            let ([dx, dy], [mx, my]) =
+                affine_grid(mat, &abcd, [src_x, src_y], [plss_hor, plss_ver]);
 
             let (src, src_off, src_stride): (&[BD::Pixel], usize, usize) =
                 if dx < 3 || dx + 8 + 4 > width || dy < 3 || dy + 8 + 4 > height {
@@ -12716,7 +12720,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     && let Some((capture, _)) = &mut recon.capture
                     && refp.iter().all(|p| p.data[0].is_some())
                 {
-                    capture.translation_luma(origin.luma, bx, by, masked);
+                    capture.record_luma(origin.luma, bx, by, masked);
                 }
             }
         }
@@ -12727,7 +12731,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             && let Some((capture, _)) = &mut recon.capture
             && refp.iter().all(|p| p.data[0].is_some())
         {
-            capture.translation_luma(origin.luma, bx, by, false);
+            capture.record_luma(origin.luma, bx, by, false);
         }
 
         // Luma residual (same walk as single-ref).
@@ -13071,7 +13075,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     .iter()
                     .all(|p| p.data[1].is_some() && p.data[2].is_some())
             {
-                capture.translation_chroma(
+                capture.record_chroma(
                     origin.chroma,
                     [cbx, cby, cbw4, cbh4],
                     trace_compound && chroma_bacp,
@@ -15359,11 +15363,12 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
         } else {
             recon.frm_hdr.gmv.m[ref0 as usize]
         };
+        let y_affine = !ref_scaled && wmp.affine != 0 && imin(bw4 * 4, bh4 * 4) >= 8;
         if warp_block {
             // dav2d warp_affine (recon_tmpl.c:1817): the 8x8 affine kernel only
             // applies for affine warps where the (subsampled) block is >= 8 in
             // both dims; otherwise ext_warp.
-            if !ref_scaled && wmp.affine != 0 && imin(bw4 * 4, bh4 * 4) >= 8 {
+            if y_affine {
                 warp_affine_plane_8bpc(
                     bd,
                     &mut recon.dst_y[dst_off..],
@@ -15459,12 +15464,15 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
             // only the first traversal commits leaves to the observation.
             #[cfg(feature = "block-map")]
             if let Some((capture, _)) = &mut recon.capture
-                && !warp_block
-                && motion_mode == MotionMode::Translation as u8
                 && refp.data[0].is_some()
                 && recon.coef_source != CoefSource::Consume
+                && (if warp_block {
+                    y_affine && capture.affine(&wmp, use_local_warp)
+                } else {
+                    motion_mode == MotionMode::Translation as u8
+                })
             {
-                capture.translation_luma(origin.luma, bx, by, false);
+                capture.record_luma(origin.luma, bx, by, false);
             }
         }
 
@@ -15732,13 +15740,16 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 && do_chroma_mc
                 && !sub8x8
                 && !chroma_bawp
-                && !warp_block
-                && motion_mode == MotionMode::Translation as u8
                 && refp.data[1].is_some()
                 && refp.data[2].is_some()
                 && recon.coef_source != CoefSource::Consume
+                && (if warp_block {
+                    c_affine && capture.affine(&c_wmp, use_local_warp)
+                } else {
+                    motion_mode == MotionMode::Translation as u8
+                })
             {
-                capture.translation_chroma(origin.chroma, [cbx, cby, cbw4, cbh4], false);
+                capture.record_chroma(origin.chroma, [cbx, cby, cbw4, cbh4], false);
             }
         }
 

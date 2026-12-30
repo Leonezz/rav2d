@@ -13,9 +13,30 @@ pub struct SampleTap {
     pub at: (u32, u32),
     /// Requested coordinates before edge extension, when different.
     pub extended_from: Option<(i32, i32)>,
-    /// Signed horizontal and vertical coefficients. Each axis sums to 64.
+    /// Signed horizontal and vertical coefficients. Each axis sums to 64
+    /// for translation and 128 for affine prediction.
     /// A zero in either axis means the value does not affect the result.
     pub weights: [i8; 2],
+}
+
+/// Edge extension is applied independently of the selected filter.
+/// Even a zero-weight read must resolve to a sample of the right depth.
+#[inline]
+pub(super) fn load_tap<BD: BitDepth>(
+    bd: BD,
+    read: &mut impl FnMut(SampleTap) -> Option<u16>,
+    extent: [u32; 2],
+    [x, y]: [i32; 2],
+    weights: [i8; 2],
+) -> Option<BD::Pixel> {
+    let u = emulated_axis(x, extent[0] as usize) as u32;
+    let v = emulated_axis(y, extent[1] as usize) as u32;
+    let value = read(SampleTap {
+        at: (u, v),
+        extended_from: ((u as i32, v as i32) != (x, y)).then_some((x, y)),
+        weights,
+    })?;
+    (i32::from(value) <= bd.bitdepth_max()).then(|| BD::Pixel::from_i32(i32::from(value)))
 }
 
 /// Actual per-plane blend in AV2 §7.13.3.14.
@@ -409,17 +430,7 @@ impl SamplePlan {
             let y = self.origin[1] + j as i32 - vertical.before();
             for (i, &wx) in horizontal.weights().iter().enumerate() {
                 let x = self.origin[0] + i as i32 - horizontal.before();
-                let u = emulated_axis(x, self.extent[0] as usize) as u32;
-                let v = emulated_axis(y, self.extent[1] as usize) as u32;
-                let value = read(SampleTap {
-                    at: (u, v),
-                    extended_from: ((u as i32, v as i32) != (x, y)).then_some((x, y)),
-                    weights: [wx, wy],
-                })?;
-                if i32::from(value) > bd.bitdepth_max() {
-                    return None;
-                }
-                *inputs.next()? = BD::Pixel::from_i32(i32::from(value));
+                *inputs.next()? = load_tap(bd, &mut read, self.extent, [x, y], [wx, wy])?;
             }
         }
         let stride = horizontal.len();

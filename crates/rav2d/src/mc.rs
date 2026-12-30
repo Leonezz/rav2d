@@ -1205,6 +1205,23 @@ pub fn opfl_derive_mv<BD: BitDepth>(
     }
 }
 
+#[inline]
+pub(crate) fn warp_filter(phase: i32) -> &'static [i8; 8] {
+    &MC_WARP_FILTER[(192 + ((phase + 512) >> 10)) as usize]
+}
+
+#[inline]
+pub(crate) fn warp_vertical<BD: BitDepth>(
+    bd: BD,
+    src: &[i16],
+    x: usize,
+    f: &[i8; 8],
+    stride: usize,
+    ib: i32,
+) -> BD::Pixel {
+    bd.pixel_clip(i32::from(filter_warp_rnd(src, x, f, stride, 7 + ib)))
+}
+
 fn filter_warp_rnd(src: &[i16], x: usize, f: &[i8; 8], stride: usize, sh: i32) -> i16 {
     let v = f[0] as i32 * src[x.wrapping_sub(3 * stride)] as i32
         + f[1] as i32 * src[x.wrapping_sub(2 * stride)] as i32
@@ -1218,16 +1235,18 @@ fn filter_warp_rnd(src: &[i16], x: usize, f: &[i8; 8], stride: usize, sh: i32) -
     (v >> sh) as i16
 }
 
-fn filter_warp_rnd_px<P: Pixel>(src: &[P], x: usize, f: &[i8; 8], stride: usize, sh: i32) -> i16 {
+#[inline]
+pub(crate) fn warp_horizontal<P: Pixel>(src: &[P], x: usize, f: &[i8; 8], ib: i32) -> i16 {
+    let sh = 7 - ib;
     let s = |i: usize| -> i32 { src[i].into() };
-    let v = f[0] as i32 * s(x.wrapping_sub(3 * stride))
-        + f[1] as i32 * s(x.wrapping_sub(2 * stride))
-        + f[2] as i32 * s(x.wrapping_sub(stride))
+    let v = f[0] as i32 * s(x.wrapping_sub(3))
+        + f[1] as i32 * s(x.wrapping_sub(2))
+        + f[2] as i32 * s(x.wrapping_sub(1))
         + f[3] as i32 * s(x)
-        + f[4] as i32 * s(x + stride)
-        + f[5] as i32 * s(x + 2 * stride)
-        + f[6] as i32 * s(x + 3 * stride)
-        + f[7] as i32 * s(x + 4 * stride)
+        + f[4] as i32 * s(x + 1)
+        + f[5] as i32 * s(x + 2)
+        + f[6] as i32 * s(x + 3)
+        + f[7] as i32 * s(x + 4)
         + ((1 << sh) >> 1);
     (v >> sh) as i16
 }
@@ -1267,9 +1286,8 @@ pub fn warp_affine_8x8<BD: BitDepth>(
     for y in 0..15 {
         let mut tmx = mx;
         for x in 0..8 {
-            let fi = (192 + ((tmx + 512) >> 10)) as usize;
-            let f = &MC_WARP_FILTER[fi];
-            mid[y * 8 + x] = filter_warp_rnd_px(src, soff + x, f, 1, 7 - ib);
+            let f = warp_filter(tmx);
+            mid[y * 8 + x] = warp_horizontal(src, soff + x, f, ib);
             tmx += abcd[0] as i32;
         }
         soff += src_stride;
@@ -1280,10 +1298,8 @@ pub fn warp_affine_8x8<BD: BitDepth>(
         let mid_base = (3 + y) * 8;
         let mut tmy = my;
         for x in 0..8 {
-            let fi = (192 + ((tmy + 512) >> 10)) as usize;
-            let f = &MC_WARP_FILTER[fi];
-            let v = filter_warp_rnd(&mid, mid_base + x, f, 8, 7 + ib);
-            dst[y * dst_stride + x] = bd.pixel_clip(v as i32);
+            let f = warp_filter(tmy);
+            dst[y * dst_stride + x] = warp_vertical(bd, &mid, mid_base + x, f, 8, ib);
             tmy += abcd[2] as i32;
         }
         my += abcd[3] as i32;
@@ -1326,9 +1342,8 @@ pub fn warp_affine_8x8t<BD: BitDepth>(
     for y in 0..15 {
         let mut tmx = mx;
         for x in 0..8 {
-            let fi = (192 + ((tmx + 512) >> 10)) as usize;
-            let f = &MC_WARP_FILTER[fi];
-            mid[y * 8 + x] = filter_warp_rnd_px(src, soff + x, f, 1, 7 - ib);
+            let f = warp_filter(tmx);
+            mid[y * 8 + x] = warp_horizontal(src, soff + x, f, ib);
             tmx += abcd[0] as i32;
         }
         soff += src_stride;
@@ -1339,8 +1354,7 @@ pub fn warp_affine_8x8t<BD: BitDepth>(
         let mid_base = (3 + y) * 8;
         let mut tmy = my;
         for x in 0..8 {
-            let fi = (192 + ((tmy + 512) >> 10)) as usize;
-            let f = &MC_WARP_FILTER[fi];
+            let f = warp_filter(tmy);
             tmp[y * tmp_stride + x] = filter_warp_rnd(&mid, mid_base + x, f, 8, 7) - bias;
             tmy += abcd[2] as i32;
         }
