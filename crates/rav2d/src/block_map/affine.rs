@@ -101,8 +101,8 @@ impl BlockMap {
         self.warp_at(plane, x, y, None)
     }
 
-    /// Two observed warps with equal averaging, or a wedge on two local
-    /// warps. Each leg can use a different matrix, kernel and grid.
+    /// Two observed warps with equal averaging or a fixed wedge.
+    /// Each leg can use a different matrix, kernel and grid.
     /// Even for a zero weight, use [AffinePlan::prepare] for
     /// both in list order, then [PreparedSample::combine] once per sample.
     pub fn compound_affine_at(

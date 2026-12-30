@@ -606,25 +606,17 @@ fn compound_local_warp_uses_both_fitted_models_only_where_observed() {
     }
 }
 
-#[test]
-fn compound_local_wedge_uses_component_mask_and_both_unrounded_predictions() {
-    // AVM 1.0.0 rotating I420, 64x64, QP 154. The lower right 32x32
-    // uses NEW_NEWMV and two fitted local models, wedge 38 with sign 1.
-    let data = include_bytes!("data/local-compound-wedge.obu");
+// Both AVM clips use mask 38, sign 1. Each tuple lists the component
+// position, native MC inputs in list order, first weight and AVM sample.
+type WedgePoint = (usize, u32, u32, [i32; 2], u8, u16);
+
+fn check_warp_wedge(data: &[u8], source: AffineSource, cases: &[WedgePoint]) -> BlockMap {
     let mut d = decoder(data, 1, true);
     let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
     let (pic, map) = d.get_picture_with_blocks(LIMIT).unwrap();
     let map = map.unwrap();
     assert_eq!(pic.frame_hdr.as_ref().unwrap().frame_offset, 2);
-    // List-ordered native Q4, effective first weight and AVM output.
-    // At Y(41,32), rounding the inputs separately would give 155.
-    for (pl, x, y, q4, first, value) in [
-        (0, 32, 32, [2765, 2440], 0, 153),
-        (0, 41, 32, [2467, 2472], 4, 154),
-        (0, 47, 32, [1808, 2134], 64, 113),
-        (1, 22, 16, [2075, 2177], 46, 131),
-        (2, 22, 20, [1435, 1354], 46, 88),
-    ] {
+    for &(pl, x, y, q4, first, value) in cases {
         let (block, plans) = map.compound_affine_at(pl, x, y).unwrap();
         assert_eq!(block.prediction, Prediction::Warp);
         assert!(map.compound_at(pl, x, y).is_none());
@@ -632,7 +624,7 @@ fn compound_local_wedge_uses_component_mask_and_both_unrounded_predictions() {
         let [a, b] = [0, 1].map(|i| {
             let p = plans[i];
             assert_eq!(p.ref_list(), Some(i as u8));
-            assert_eq!(p.source(), AffineSource::Local);
+            assert_eq!(p.source(), source);
             // Even a zero-weight input was loaded.
             assert!(p.prepare(|_| None).is_none());
             let input = p
@@ -654,7 +646,53 @@ fn compound_local_wedge_uses_component_mask_and_both_unrounded_predictions() {
         assert_eq!(sample.value, value);
         assert_eq!(read_sample(&pic, pl, x, y), Some(value));
     }
+    map
+}
+
+#[test]
+fn compound_local_wedge_uses_component_mask_and_both_unrounded_predictions() {
+    // AVM 1.0.0 rotating I420, 64x64, QP 154. The lower right 32x32
+    // uses NEW_NEWMV and two fitted local models.
+    // At Y(41,32), rounding the inputs separately would give 155.
+    let cases = [
+        (0, 32, 32, [2765, 2440], 0, 153),
+        (0, 41, 32, [2467, 2472], 4, 154),
+        (0, 47, 32, [1808, 2134], 64, 113),
+        (1, 22, 16, [2075, 2177], 46, 131),
+        (2, 22, 20, [1435, 1354], 46, 88),
+    ];
+    let map = check_warp_wedge(
+        include_bytes!("data/local-compound-wedge.obu"),
+        AffineSource::Local,
+        &cases,
+    );
     assert!(map.compound_affine_at(0, 31, 32).is_none());
+}
+
+#[test]
+fn compound_global_wedge_requires_two_warps_and_no_residual() {
+    // AVM 1.0.0 rotating I420, 128x128, QP 140. At Y(75,96),
+    // rounding both global predictors first would give 118.
+    let cases = [
+        (0, 64, 96, [2052, 1931], 0, 121),
+        (0, 75, 96, [1913, 1858], 24, 117),
+        (0, 79, 96, [1959, 1996], 64, 122),
+        (1, 36, 49, [1700, 1951], 2, 121),
+        (2, 36, 49, [1580, 1835], 2, 114),
+    ];
+    let map = check_warp_wedge(
+        include_bytes!("data/global-compound-wedge.obu"),
+        AffineSource::Global,
+        &cases,
+    );
+    // The top left 16x64 also uses GLOBAL_GLOBALMV with two
+    // actual warps and a wedge, but has a coded residual.
+    let residual = map.at(0, 0).unwrap();
+    assert_eq!(residual.prediction, Prediction::Warp);
+    assert!(!residual.skip_txfm && residual.references[1].is_some());
+    for pl in 0..3 {
+        assert!(map.compound_affine_at(pl, 0, 0).is_none());
+    }
 }
 
 #[test]

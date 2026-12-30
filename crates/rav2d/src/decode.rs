@@ -12332,7 +12332,8 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         && refs[0] != refs[1]
         && warp_use == [true; 2];
     #[cfg(feature = "block-map")]
-    let local_wedge = local_pair && comp_type == crate::levels::CompInterType::Wedge as u8;
+    let warp_wedge =
+        warp_use == [true; 2] && comp_type == crate::levels::CompInterType::Wedge as u8;
     #[cfg(feature = "block-map")]
     let trace_warp = recon.coef_source != CoefSource::Consume
         && !is_opfl
@@ -12340,7 +12341,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             || (inter_mode == CompInterPredMode::GlobalMvGlobalMv as u8
                 && motion_mode == MotionMode::Translation as u8
                 && warp_use.contains(&true)))
-        && (comp_type == crate::levels::CompInterType::Avg as u8 || local_wedge)
+        && (comp_type == crate::levels::CompInterType::Avg as u8 || warp_wedge)
         && cwp_idx == i32::from(CWP_EQUAL)
         && recon
             .capture
@@ -12565,9 +12566,9 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             }
         }
 
-        // The fixed wedge also applies to two observed local warps.
+        // The fixed wedge also applies to two observed warps, never a mixed pair.
         #[cfg(feature = "block-map")]
-        if (trace_masked || (warp_pair && local_wedge))
+        if (trace_masked || (warp_pair && warp_wedge))
             && let Some((capture, _)) = &mut recon.capture
             && refp.iter().all(|p| p.data[0].is_some())
         {
