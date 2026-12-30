@@ -88,6 +88,35 @@ impl Masks {
         self.wedge_buf(ss_idx, off)
     }
 
+    /// A leaf's full luma shape selects the table, even at a clipped edge.
+    /// The sample position is local to the selected component's MC unit.
+    #[cfg(feature = "block-map")]
+    pub(crate) fn wedge_sample(
+        &self,
+        [w, h]: [u32; 2],
+        index: u8,
+        [sx, sy]: [i32; 2],
+        [x, y]: [u32; 2],
+    ) -> Option<u8> {
+        if !matches!(w, 8 | 16 | 32 | 64)
+            || !matches!(h, 8 | 16 | 32 | 64)
+            || usize::from(index) >= WEDGE_CODEBOOK_16.len()
+            || !matches!((sx, sy), (0, 0) | (1, 0) | (1, 1))
+            || x >= w >> sx
+            || y >= h >> sy
+        {
+            return None;
+        }
+        let mask = self.wedge_mask(
+            block_size_for_dims(w as usize, h as usize) as usize,
+            w as usize / 4,
+            h as usize / 4,
+            usize::from(index),
+            (sx + sy) as usize,
+        );
+        mask.get((y * (w >> sx) + x) as usize).copied()
+    }
+
     /// Returns the TMVP wedge mask for the given block size and wedge index.
     pub fn wedge_tmvp(&self, bs: usize, bw4: usize, bh4: usize, widx: usize) -> &[u8] {
         let off = self.wedge_offsets[bs - BS_64X64] as usize * 68 + (bw4 * bh4 / 4) * widx;
@@ -801,6 +830,13 @@ const fn block_size_for_dims(w: usize, h: usize) -> BlockSize {
         (64, 64) => BlockSize::Bs64x64,
         _ => panic!(),
     }
+}
+
+/// The decoder and deferred sample plans use the same immutable lookup tables.
+/// No picture or block map owns a separate copy.
+pub(crate) fn masks() -> &'static Masks {
+    static MASKS: std::sync::LazyLock<Box<Masks>> = std::sync::LazyLock::new(init_masks);
+    &MASKS
 }
 
 /// Initialize all wedge and inter-intra masks.

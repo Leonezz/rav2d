@@ -35,6 +35,15 @@ pub enum CompoundBlend {
         weight: u8,
         inverted: bool,
     },
+    /// Wedge weight in sixty-fourths after component subsampling and
+    /// reference ordering (§§7.13.3.27, 7.13.3.30). Both inputs report
+    /// the same WedgeIndex and wedge_sign. No luma pixels are inputs to
+    /// the fixed mask. A zero-weight input is loaded only.
+    WedgeMask {
+        weight: u8,
+        index: u8,
+        inverted: bool,
+    },
     /// Signed weight of this input in sixteenths. In skip mode the
     /// selected motion candidate supplies the weight instead of cwp_idx.
     Cwp {
@@ -54,9 +63,23 @@ pub struct CompoundSample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlendPlan {
     EqualAverage,
-    ImplicitMask { first: u8 },
-    Cwp { first: i8, inherited: bool },
-    DifferenceMask { inverted: bool, plane: MaskPlane },
+    ImplicitMask {
+        first: u8,
+    },
+    Cwp {
+        first: i8,
+        inherited: bool,
+    },
+    DifferenceMask {
+        inverted: bool,
+        plane: MaskPlane,
+    },
+    WedgeMask {
+        index: u8,
+        inverted: bool,
+        mask: u8,
+        plane: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +241,25 @@ impl SamplePlan {
                     _ => return None,
                 },
             },
+            (Prediction::Masked, code) => {
+                let index = code.unsigned_abs().checked_sub(super::WEDGE_BIAS)?;
+                let local = [
+                    point[0].checked_sub(block.x >> sub[0])?,
+                    point[1].checked_sub(block.y >> sub[1])?,
+                ];
+                let mask = crate::wedge::masks().wedge_sample(
+                    [block.width, block.height],
+                    index,
+                    sub,
+                    local,
+                )?;
+                BlendPlan::WedgeMask {
+                    index,
+                    inverted: code < 0,
+                    mask,
+                    plane: plane as u8,
+                }
+            }
             (Prediction::Inter, CWP_EQUAL) => BlendPlan::EqualAverage,
             (Prediction::Inter, first)
                 if leg.is_some() && CWP_WEIGHTING_FACTOR.iter().any(|row| row.contains(&first)) =>
@@ -626,6 +668,21 @@ impl PreparedSample {
             BlendPlan::EqualAverage => {
                 mc::avg(bd, &mut dst, 1, &a, &b, 1, 1);
                 [CompoundBlend::EqualAverage; 2]
+            }
+            BlendPlan::WedgeMask {
+                index,
+                inverted,
+                mask,
+                ..
+            } => {
+                let (x, y) = if inverted { (&b, &a) } else { (&a, &b) };
+                mc::mask_fn(bd, &mut dst, 1, x, y, 1, 1, &[mask]);
+                let first = if inverted { 64 - mask } else { mask };
+                [first, 64 - first].map(|weight| CompoundBlend::WedgeMask {
+                    weight,
+                    index,
+                    inverted,
+                })
             }
             BlendPlan::DifferenceMask { inverted, .. } => {
                 let mut p = [self.raw; 4];

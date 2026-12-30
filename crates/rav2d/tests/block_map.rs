@@ -923,6 +923,100 @@ fn difference_mask_uses_both_unrounded_luma_inputs_on_every_plane() {
 }
 
 #[test]
+fn wedge_uses_the_decoded_sign_and_component_grid_without_luma_probes() {
+    // AVM 1.0.0, five frames. Two analytic textures flank a middle
+    // frame blended with AVM's masks. Decode order 0,4,2,1,3. The first
+    // stream uses resize-mode=2. The other two have integer translations.
+    // avmdec --rawvideo --skip-film-grain, SHA-256 in stream order:
+    // cbef4ed79261b51595dc3d34b31a7cc698932ec8a68bca381650af26dc1d32ee
+    // 73625ee3ece6e9278e5df9cc40a5729d410346daafb22078725907484fa8e60d
+    // 64f172b9ada2c709b6c3851670535201d74f44e91555d5123c6bf42c7b1f5a97
+    let scaled = include_bytes!("data/wedge-420-10.obu");
+    let half = include_bytes!("data/wedge-422-10.obu");
+    let full = include_bytes!("data/wedge-444-8.obu");
+    let read = |pic: &Picture, p, x, y| {
+        pic.plane_row_u16(p, y)
+            .and_then(|row| row.get(x).copied())
+            .or_else(|| pic.plane_row_u8(p, y)?.get(x).copied().map(u16::from))
+    };
+    for threads in [1, 4] {
+        for (data, resampled, samples) in [
+            (
+                scaled.as_slice(),
+                true,
+                &[
+                    (0, 32, 21, 47, true, 0, [5420, 11143], 696),
+                    (0, 20, 35, 58, false, 4, [6344, 2662], 181),
+                    // AVM luma mask taps [48,56,32,48] and [16,32,8,16].
+                    (1, 15, 7, 47, true, 46, [8669, 6218], 499),
+                    (2, 12, 5, 47, true, 18, [8865, 6912], 466),
+                ][..],
+            ),
+            (
+                half.as_slice(),
+                false,
+                &[
+                    // The same position selects [64,60] in the luma table.
+                    (1, 5, 21, 9, true, 62, [11776, 3312], 719),
+                    (2, 5, 21, 9, true, 62, [9360, 7552], 581),
+                ][..],
+            ),
+            (
+                full.as_slice(),
+                false,
+                &[
+                    // A 32x16 block clipped to 28x12 at the frame edge.
+                    (0, 50, 59, 0, false, 12, [2896, 2416], 157),
+                    (2, 50, 59, 0, false, 12, [1104, 1888], 109),
+                    (2, 59, 59, 0, false, 64, [2928, 1968], 183),
+                ][..],
+            ),
+        ] {
+            let mut d = decoder(data, threads, true);
+            let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
+            let (picture, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+            let map = map.unwrap();
+            assert!(map.retained_bytes() <= LIMIT);
+            for &(p, x, y, index, inverted, first, raw, expected) in samples {
+                let (block, plans) = map.compound_at(p, x, y).unwrap();
+                assert_eq!(block.prediction, Prediction::Masked);
+                assert_eq!(block.references.map(|r| r.unwrap().slot), [0, 1]);
+                assert!(map.sample_at(p, x, y).is_none());
+                let [a, b] = [0, 1].map(|i| {
+                    let plan = plans[i];
+                    assert_eq!(plan.ref_list(), Some(i as u8));
+                    assert_eq!(plan.scaled_grid().is_some(), resampled);
+                    assert_eq!(plan.mask_luma_points().len(), 0);
+                    plan.prepare(|tap| read(&refs[i], p, tap.at.0 as usize, tap.at.1 as usize))
+                        .unwrap()
+                });
+                assert_eq!([a.interpolated(), b.interpolated()], raw);
+                assert_eq!(b.combine(a), None);
+                assert_eq!(a.combine_with_luma(b, &[[a, b]]), None);
+                let result = a.combine(b).unwrap();
+                assert_eq!(
+                    result.inputs,
+                    [first, 64 - first].map(|weight| {
+                        CompoundBlend::WedgeMask {
+                            weight,
+                            index,
+                            inverted,
+                        }
+                    })
+                );
+                assert_eq!(result.value, expected);
+                assert_eq!(read(&picture, p, x as usize, y as usize), Some(expected));
+            }
+            if resampled {
+                // Adjacent 8x16 wedge leaf carries coded residuals.
+                assert!(map.compound_at(0, 8, 0).is_none());
+                assert!(map.compound_at(1, 4, 0).is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn filtered_resize_does_not_expose_a_compound_plan() {
     let mut d = decoder(include_bytes!("data/avmenc/avmenc-resize.obu"), 1, true);
     for _ in 0..3 {

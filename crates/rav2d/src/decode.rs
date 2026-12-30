@@ -3063,9 +3063,7 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
     // `f->seq_hdr->hbd` (0 for 8bpc, 1 for 10bpc, 2 for 12bpc); used by deblock
     // thresholds, which scale with `2 * hbd` bits.
     let hbd_v: i32 = seq_hdr.hbd as i32;
-    // Inter-intra / wedge / segmentation prediction masks (`dav2d_masks`), built
-    // once per frame for the compound + interintra recon paths.
-    let masks = crate::wedge::init_masks();
+    let masks = crate::wedge::masks();
     let recon_frame = ReconFrameCtx {
         dq: &*dq,
         user_qm: user_qm.as_deref(),
@@ -3432,7 +3430,7 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
                                 &svc_v,
                                 seq_hdr,
                                 frame_hdr,
-                                &masks,
+                                masks,
                                 crate::internal::Pass::Entropy as u8
                                     | crate::internal::Pass::MvRes as u8,
                                 CoefSource::ParseStage,
@@ -3564,7 +3562,7 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
                                 &svc_v,
                                 seq_hdr,
                                 frame_hdr,
-                                &masks,
+                                masks,
                                 crate::internal::Pass::Recon as u8,
                                 CoefSource::Consume,
                                 &mut ft_cf[..],
@@ -3650,7 +3648,7 @@ pub fn decode_frame_main(fc: &mut crate::internal::FrameContext, n_passes: i32) 
                                 &svc_v,
                                 seq_hdr,
                                 frame_hdr,
-                                &masks,
+                                masks,
                                 crate::internal::PASS_ALL,
                                 CoefSource::ParseRecon,
                                 &mut [],
@@ -12492,6 +12490,10 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         && motion_mode == MotionMode::Translation as u8
         && recon.coef_source != CoefSource::Consume;
     #[cfg(feature = "block-map")]
+    let trace_masked = trace_translation
+        && (comp_type == crate::levels::CompInterType::Wedge as u8
+            || comp_type == crate::levels::CompInterType::Seg as u8);
+    #[cfg(feature = "block-map")]
     let trace_compound = trace_translation
         && comp_type == crate::levels::CompInterType::Avg as u8
         && (cwp_idx == i32::from(CWP_EQUAL) || recon.seq_hdr.cwp);
@@ -12614,15 +12616,6 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     ss_hor != 0,
                     ss_ver != 0,
                 );
-                // The luma sample derives its mask from these two
-                // predictions. Chroma reuses a separate luma footprint.
-                #[cfg(feature = "block-map")]
-                if trace_translation
-                    && let Some((capture, _)) = &mut recon.capture
-                    && refp.iter().all(|p| p.data[0].is_some())
-                {
-                    capture.translation_luma(false);
-                }
             }
             _ => {
                 // AVG (or implicit mask / CWP weighted)
@@ -12702,6 +12695,15 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     capture.translation_luma(masked);
                 }
             }
+        }
+
+        // Both explicit masks used the two observed luma translations.
+        #[cfg(feature = "block-map")]
+        if trace_masked
+            && let Some((capture, _)) = &mut recon.capture
+            && refp.iter().all(|p| p.data[0].is_some())
+        {
+            capture.translation_luma(false);
         }
 
         // Luma residual (same walk as single-ref).
@@ -13036,8 +13038,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             // Both chroma planes took the same unrefined MC branch. A
             // difference mask comes from luma, never the implicit UV mask.
             #[cfg(feature = "block-map")]
-            if (trace_compound
-                || (trace_translation && comp_type == crate::levels::CompInterType::Seg as u8))
+            if (trace_compound || trace_masked)
                 && let Some((capture, _)) = &mut recon.capture
                 && pl == 2
                 && has_luma

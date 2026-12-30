@@ -35,8 +35,8 @@ pub struct BlockReference {
     /// The reference has a different coded extent. In this case the raw
     /// vector alone does not give the displacement between picture grids.
     pub scaled: bool,
-    /// Omitted for warp, wedge and subblock refinement. A masked leaf
-    /// reports translations only for a traceable luma difference mask.
+    /// Omitted for warp and subblock refinement. A masked leaf reports
+    /// translations only for an observed wedge or difference mask.
     pub translation: Option<Translation>,
 }
 
@@ -80,10 +80,14 @@ pub struct Block {
     /// Local inter references only. Neither IBC nor TIP names a normal slot.
     pub references: [Option<BlockReference>; 2],
     // Inter: effective signed first CWP weight, including skip inheritance.
-    // Masked: mask_sign for observed difference MC. The actual mask is
-    // sample-dependent. Share this byte to keep the leaf budget unchanged.
+    // Masked: 0/1 = difference mask sign. For a wedge the magnitude is
+    // WedgeIndex + 2 and a negative sign swaps the inputs. This stores
+    // all 68 choices and both signs without growing the leaf.
     blend_parameter: i8,
 }
+
+// Masked values 0 and 1 are reserved for difference masks.
+const WEDGE_BIAS: u8 = 2;
 
 // Keep the filter and weight in existing padding, including on 32-bit targets.
 const _: () = assert!(size_of::<Block>() <= 64);
@@ -198,14 +202,14 @@ impl BlockMap {
         Some((block, plan))
     }
 
-    /// Two translations with averaging, signed CWP or a luma difference
-    /// mask (§§7.13.3.14, 7.13.3.28–30). Either reference can be scaled.
+    /// Two translations with averaging, signed CWP, a wedge or a luma difference
+    /// mask (§§7.13.3.14, 7.13.3.27–30). Either reference can be scaled.
     /// An implicit border mask requires two unscaled references. The same
     /// plane, filtering and residual checks as [Self::sample_at] apply.
     /// Prepare both inputs before combining, even for a zero weight.
     /// For chroma, also prepare the luma pairs at the positions returned
     /// by [SamplePlan::mask_luma_points] before applying a difference mask.
-    /// Excludes wedge, refinement and split prediction units.
+    /// Excludes refinement and split prediction units.
     pub fn compound_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, [SamplePlan; 2])> {
         let (block, mut first, masked) = self.input_at(plane, x, y, Some(0))?;
         let (_, mut second, _) = self.input_at(plane, x, y, Some(1))?;
@@ -571,16 +575,28 @@ impl Block {
         } else {
             Inter
         };
-        let difference = self.prediction == Masked
-            && inter.comp_type == CompInterType::Seg as u8
+        // Only difference masks depend on the observed luma samples.
+        let wedge = inter.comp_type == CompInterType::Wedge as u8;
+        let masked = self.prediction == Masked
+            && (wedge || builder.sampling.unfiltered & 1 != 0)
             && builder.translation & PLAIN_LUMA != 0
-            && builder.sampling.unfiltered & 1 != 0
             && self.skip_txfm
             && self.references[1].is_some()
             && self.width.max(self.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
-        if self.prediction == Inter || difference {
+        if self.prediction == Inter || masked {
             use FilterMode::*;
-            if difference {
+            if masked && wedge {
+                let code = inter
+                    .wedge_idx
+                    .checked_add_unsigned(WEDGE_BIAS)
+                    .filter(|&x| x >= WEDGE_BIAS as i8)
+                    .ok_or(Inconsistent)?;
+                self.blend_parameter = match inter.wedge_sign {
+                    0 => code,
+                    1 => -code,
+                    _ => return Err(Inconsistent),
+                };
+            } else if masked {
                 self.blend_parameter = inter.mask_sign as i8;
             } else if self.references[1].is_some() {
                 self.blend_parameter = inter.cwp_idx;
@@ -589,7 +605,7 @@ impl Block {
                 .get(inter.filter as usize)
                 .copied();
         }
-        if matches!(self.prediction, Inter | InterIntra | BruCopy) || difference {
+        if matches!(self.prediction, Inter | InterIntra | BruCopy) || masked {
             for (i, reference) in self.references.iter_mut().enumerate() {
                 if let Some(r) = reference {
                     // SAFETY: both views of Mv have the same initialized bits.
