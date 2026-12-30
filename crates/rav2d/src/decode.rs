@@ -4368,10 +4368,8 @@ pub fn decode_frame(
 /// AV2 §§7.13.3.14, 7.13.3.20. A scaled reference still uses the global warp matrix.
 /// Its scale selects the extended filter at prediction time.
 fn global_warp_allowed(header: &FrameHeader, index: usize) -> bool {
-    let mut gm = header.gmv.m[index];
-    gm.wm_type > crate::headers::WarpedMotionType::Translation
+    header.gmv.m[index].wm_type > crate::headers::WarpedMotionType::Translation
         && header.force_integer_mv == 0
-        && crate::warpmv::get_shear_params(&mut gm) == 0
 }
 
 /// Build a `FrameContext` from the decoder context's parsed headers and tile

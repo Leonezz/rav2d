@@ -2398,6 +2398,12 @@ fn parse_frame_hdr(
                 }
                 mat[0] = gb.get_bits_subexp(ref_mat[0] >> 13, 0x4000) * 8192;
                 mat[1] = gb.get_bits_subexp(ref_mat[1] >> 13, 0x4000) * 8192;
+                // §§7.13.3.14, 7.13.3.21. Keep the derived shear with the model
+                // consumed by single and compound prediction. A valid matrix with
+                // excessive shear still selects extended warp (affine == 0).
+                if crate::warpmv::get_shear_params(&mut hdr.gmv.m[i]) != 0 {
+                    return Err(Rav2dError::InvalidData);
+                }
             }
         }
     } // end coded frame tools

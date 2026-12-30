@@ -3976,6 +3976,28 @@ fn bit_exact_split_lossless_difference_masks() {
     );
 }
 
+// AVM 1.0.0 --rawvideo --skip-film-grain --output-bit-depth=8.
+// §§7.13.3.14, 7.13.3.19–21. The last picture uses both GLOBALMV and
+// GLOBAL_GLOBALMV with two distinct slots. Its 8x32 and 16x8 luma blocks
+// use affine prediction while one chroma dimension forces extended warp.
+#[test]
+fn bit_exact_global_warp_shear() {
+    check_square_display(
+        "global-warp.obu",
+        144,
+        1,
+        3,
+        "875ec0f358d55988f6846df96b5f9f1d",
+    );
+    // 128x128 -> 144x144. Even the 16x16 GLOBALMV at (64,16) uses
+    // extended warp on all planes because the reference is scaled.
+    let scaled = include_bytes!("data/global-warp-scaled.obu");
+    assert_eq!(
+        output_md5(&[scaled], true).unwrap(),
+        "cdf6bbd19ee555d62fad6d47c179bcea"
+    );
+}
+
 // AVM 1.0.0 --rawvideo --skip-film-grain. Two multi-slot refreshes
 // and out-of-order SEFs, short refreshes with sequence ID 15, then a
 // Switch that actually predicts from a downscaled bridge.
