@@ -379,6 +379,127 @@ fn scaled_grid_uses_the_original_block_start_and_the_padded_reference() {
 }
 
 #[test]
+fn split_prediction_preserves_the_scaled_origin_and_each_real_kernel() {
+    // The same AVM 1.0.0 fixtures as bit_exact_split_scaled_prediction.
+    // The coded 192x192 picture clips the bottom and right of the leaf.
+    for threads in [1, 4] {
+        let mut d = decoder(include_bytes!("data/scaled-large-422.obu"), threads, true);
+        let source = d.get_picture().unwrap();
+        let (pic, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+        let map = map.unwrap();
+        assert_eq!(map.blocks().len(), 1);
+        assert!(map.retained_bytes() <= LIMIT);
+        assert!(map.sample_at(0, 192, 191).is_none());
+        assert!(map.sample_at(1, 96, 0).is_none());
+        for (p, x, y, phase, expected) in [
+            (0, 63, 63, [14, 14], 480),
+            (0, 64, 63, [8, 14], 474),
+            (0, 66, 0, [14, 13], 489),
+            (0, 0, 66, [13, 14], 482),
+            (1, 66, 66, [14, 14], 436),
+            (2, 95, 191, [3, 4], 518),
+        ] {
+            let (leaf, plan) = map.sample_at(p, x, y).unwrap();
+            assert_eq!((leaf.width, leaf.height), (256, 256));
+            let grid = plan.scaled_grid().unwrap();
+            assert_eq!(grid.block_origin, [0, 0]);
+            assert_eq!(grid.block_size, [if p == 0 { 256 } else { 128 }, 256]);
+            assert_eq!(grid.start_1024, [-139, -139]);
+            assert_eq!(grid.step_1024, [683, 683]);
+            assert_eq!(plan.phase(), phase);
+            assert_eq!(plan.tap_count(), 64);
+            assert_eq!(
+                plan.predict(|tap| source
+                    .plane_row_u16(p, tap.at.1 as usize)?
+                    .get(tap.at.0 as usize)
+                    .copied()),
+                Some(expected)
+            );
+            assert_eq!(
+                pic.plane_row_u16(p, y as usize).unwrap()[x as usize],
+                expected
+            );
+        }
+
+        let mut d = decoder(include_bytes!("data/scaled-large-pair.obu"), threads, true);
+        let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
+        let map = next(&mut d);
+        for (p, x, y, origin, size, expected) in [
+            (0, 75, 0, [0, 0], [128, 128], 478),
+            (0, 130, 66, [128, 0], [64, 128], 586),
+            (1, 66, 32, [64, 0], [32, 64], 567),
+            (2, 66, 32, [64, 0], [32, 64], 511),
+        ] {
+            let (leaf, plans) = map.compound_at(p, x, y).unwrap();
+            assert_eq!(leaf.references.map(|r| r.unwrap().slot), [1, 0]);
+            assert_eq!(plans[0].scaled_grid(), None);
+            let grid = plans[1].scaled_grid().unwrap();
+            assert_eq!((grid.block_origin, grid.block_size), (origin, size));
+            assert_eq!(plans.map(|plan| plan.tap_count()), [1, 64]);
+            let [a, b] = [0, 1].map(|i| {
+                plans[i]
+                    .prepare(|tap| {
+                        refs[1 - i]
+                            .plane_row_u16(p, tap.at.1 as usize)?
+                            .get(tap.at.0 as usize)
+                            .copied()
+                    })
+                    .unwrap()
+            });
+            assert_eq!(a.combine(b).unwrap().value, expected);
+        }
+        // Cropped-away padding of the 128x85 source remains unavailable.
+        let (_, pair) = map.compound_at(0, 191, 127).unwrap();
+        assert!(
+            pair[1]
+                .prepare(|tap| refs[0]
+                    .plane_row_u16(0, tap.at.1 as usize)?
+                    .get(tap.at.0 as usize)
+                    .copied())
+                .is_none()
+        );
+        assert!(next(&mut d).compound_at(0, 75, 0).is_none()); // residual
+    }
+}
+
+#[test]
+fn split_averaging_keeps_the_executed_border_mask_per_unit() {
+    // AVM 1.0.0 I444 8-bit. Both MVs are (0,2) in eighths. The kernel
+    // touching the right edge actually uses a mask even at equal weights.
+    let mut d = decoder(include_bytes!("data/large-mask-444.obu"), 1, true);
+    let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
+    let map = next(&mut d);
+    assert_eq!(map.blocks().len(), 1);
+    for (x, blend, values) in [
+        (63, CompoundBlend::EqualAverage, [129, 131, 130]),
+        (
+            64,
+            CompoundBlend::ImplicitMask { weight: 1 },
+            [128, 130, 127],
+        ),
+    ] {
+        for (plane, value) in values.into_iter().enumerate() {
+            let (leaf, plans) = map.compound_at(plane, x, 63).unwrap();
+            assert_eq!((leaf.width, leaf.height), (128, 128));
+            let [a, b] = [0, 1].map(|i| {
+                plans[i]
+                    .prepare(|tap| {
+                        refs[i]
+                            .plane_row_u8(plane, tap.at.1 as usize)?
+                            .get(tap.at.0 as usize)
+                            .copied()
+                            .map(u16::from)
+                    })
+                    .unwrap()
+            });
+            let result = a.combine(b).unwrap();
+            assert_eq!(result.inputs, [blend; 2]);
+            assert_eq!(result.value, value);
+        }
+    }
+}
+
+#[test]
 fn integer_luma_follows_signed_motion_and_reports_the_extended_edge() {
     // AVM 1.0.0, POC 2. Slot zero still contains POC 0. Compare the two
     // reconstructed planes as well as the independently decoded samples.

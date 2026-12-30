@@ -12713,7 +12713,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     && let Some((capture, _)) = &mut recon.capture
                     && refp.iter().all(|p| p.data[0].is_some())
                 {
-                    capture.translation_luma(masked);
+                    capture.translation_luma(origin.luma, bx, by, masked);
                 }
             }
         }
@@ -12724,7 +12724,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             && let Some((capture, _)) = &mut recon.capture
             && refp.iter().all(|p| p.data[0].is_some())
         {
-            capture.translation_luma(false);
+            capture.translation_luma(origin.luma, bx, by, false);
         }
 
         // Luma residual (same walk as single-ref).
@@ -13070,7 +13070,11 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                     .iter()
                     .all(|p| p.data[1].is_some() && p.data[2].is_some())
             {
-                capture.translation_chroma(trace_compound && chroma_bacp);
+                capture.translation_chroma(
+                    origin.chroma,
+                    [cbx, cby, cbw4, cbh4],
+                    trace_compound && chroma_bacp,
+                );
             }
             let _ = opfl_bacp_chroma;
         }
@@ -15461,7 +15465,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 && refp.data[0].is_some()
                 && recon.coef_source != CoefSource::Consume
             {
-                capture.translation_luma(false);
+                capture.translation_luma(origin.luma, bx, by, false);
             }
         }
 
@@ -15735,7 +15739,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 && refp.data[2].is_some()
                 && recon.coef_source != CoefSource::Consume
             {
-                capture.translation_chroma(false);
+                capture.translation_chroma(origin.chroma, [cbx, cby, cbw4, cbh4], false);
             }
         }
 

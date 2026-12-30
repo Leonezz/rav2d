@@ -116,7 +116,7 @@ impl BlendPlan {
 }
 
 /// Scaled translation (§7.13.3.17). Sizes of pictures are unpadded luma
-/// dimensions. The MC unit and its reference grid use the selected plane.
+/// dimensions. The prediction and its reference grid use the selected plane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScaledGrid {
     pub current_size: [u32; 2],
@@ -150,8 +150,10 @@ pub struct SamplePlan {
 const _: () = assert!(NUM_REF_FRAMES * REFS_PER_FRAME <= u8::MAX as usize + 1);
 
 impl SamplePlan {
-    /// Maximum luma leaf side with an unsplit fractional MC unit.
-    pub const MAX_FRACTIONAL_LUMA_SIDE: u32 = 64;
+    /// Maximum AV2 luma prediction side, including split kernel calls.
+    pub const MAX_FRACTIONAL_LUMA_SIDE: u32 = 256;
+    /// Explicit wedge and difference masks still require an unsplit leaf.
+    pub const MAX_EXPLICIT_MASK_LUMA_SIDE: u32 = 64;
 
     pub(super) fn new(
         map: &BlockMap,
@@ -169,9 +171,6 @@ impl SamplePlan {
         let mut phase = [0; 2];
         let mut extent = [0; 2];
         let scaled = if reference.scaled {
-            if block.width.max(block.height) > Self::MAX_FRACTIONAL_LUMA_SIDE {
-                return None;
-            }
             let mut grid = ScaledGrid {
                 current_size: [map.coded_width, map.coded_height],
                 reference_size: map.storage.scaled_sizes[reference.ref_idx as usize],
@@ -212,11 +211,8 @@ impl SamplePlan {
         let filter = if scaled.is_none() && phase == [0, 0] {
             None
         } else {
-            // A larger leaf is reconstructed in smaller MC units. Do not
-            // infer their effective filter widths from the outer leaf.
-            if block.width.max(block.height) > Self::MAX_FRACTIONAL_LUMA_SIDE {
-                return None;
-            }
+            // §7.13.3.18 substitutes filters only for axes <= 4 samples.
+            // Every split unit is at least 32 samples even on chroma.
             Some(block.interpolation_filter?)
         };
         let taps = match filter {

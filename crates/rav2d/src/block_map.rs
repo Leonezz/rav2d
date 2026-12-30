@@ -192,8 +192,8 @@ impl BlockMap {
     /// 1 = Cb, 2 = Cr). The leaf's MV is still in eighths of a luma sample.
     /// Requires an 8- or 10-bit reconstruction. A chroma block shared across
     /// different luma leaves has no single owner and is not reported.
-    /// Fractional or scaled translation requires one unsplit MC unit
-    /// (up to 64x64 luma samples). For a scaled reference use
+    /// A split reconstruction keeps one prediction grid across the
+    /// kernel calls. For a scaled reference use
     /// [SamplePlan::scaled_grid] even when both phases are zero.
     pub fn sample_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, SamplePlan)> {
         let (block, plan, false) = self.input_at(plane, x, y, None)? else {
@@ -209,7 +209,7 @@ impl BlockMap {
     /// Prepare both inputs before combining, even for a zero weight.
     /// For chroma, also prepare the luma pairs at the positions returned
     /// by [SamplePlan::mask_luma_points] before applying a difference mask.
-    /// Excludes refinement and split prediction units.
+    /// Excludes refinement. Explicit masks require an unsplit luma leaf.
     pub fn compound_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, [SamplePlan; 2])> {
         let (block, mut first, masked) = self.input_at(plane, x, y, Some(0))?;
         let (_, mut second, _) = self.input_at(plane, x, y, Some(1))?;
@@ -280,7 +280,41 @@ struct Builder {
     max_blocks: usize,
     global_warp: [u8; REFS_PER_FRAME],
     sampling: Sampling,
-    translation: u32,
+    translation: McUnits,
+}
+
+// Each plane can choose a different blend for each kernel call. Stage
+// only the current leaf (up to 4x4 units), then fold the flags into
+// the existing cell index. Indices 0/1 record plain/implicit blending.
+#[derive(Default)]
+struct McUnits {
+    luma: [u16; 2],
+    chroma: [u16; 2],
+}
+
+const UNIT_SIDE: usize = 64;
+const UNIT_MI: usize = UNIT_SIDE / 4;
+const UNITS: usize = SamplePlan::MAX_FRACTIONAL_LUMA_SIDE as usize / UNIT_SIDE;
+const _: () = assert!(UNITS * UNITS <= u16::BITS as usize);
+
+impl McUnits {
+    fn bit(x: usize, y: usize) -> u16 {
+        let (col, row) = (x / UNIT_MI, y / UNIT_MI);
+        if col < UNITS && row < UNITS {
+            1 << (row * UNITS + col)
+        } else {
+            0
+        }
+    }
+
+    fn flags(&self, x: usize, y: usize) -> u32 {
+        let bit = Self::bit(x, y);
+        let flag = |mask, value| if mask & bit != 0 { value } else { 0 };
+        flag(self.luma[0], PLAIN_LUMA)
+            | flag(self.luma[1], BACP_LUMA)
+            | flag(self.chroma[0], PLAIN_CHROMA)
+            | flag(self.chroma[1], BACP_CHROMA)
+    }
 }
 
 impl Capture {
@@ -288,17 +322,26 @@ impl Capture {
         Self(Builder::new(fc, max_bytes, grain))
     }
 
-    /// Record the executed MC branch separately for each plane. Split
-    /// compound units can make different choices and remain ineligible.
-    pub(crate) fn translation_luma(&mut self, masked: bool) {
+    pub(crate) fn translation_luma(&mut self, [ox, oy]: [i32; 2], bx: i32, by: i32, masked: bool) {
         if let Ok(builder) = &mut self.0 {
-            builder.translation |= if masked { BACP_LUMA } else { PLAIN_LUMA };
+            builder.translation.luma[masked as usize] |=
+                McUnits::bit((bx - ox) as usize, (by - oy) as usize);
         }
     }
 
-    pub(crate) fn translation_chroma(&mut self, masked: bool) {
-        if let Ok(builder) = &mut self.0 {
-            builder.translation |= if masked { BACP_CHROMA } else { PLAIN_CHROMA };
+    pub(crate) fn translation_chroma(
+        &mut self,
+        [ox, oy]: [i32; 2],
+        [bx, by, bw, bh]: [i32; 4],
+        masked: bool,
+    ) {
+        // Lossy subsampled chroma can cover two luma units on either axis.
+        let Ok(builder) = &mut self.0 else { return };
+        for y in (0..bh).step_by(UNIT_MI) {
+            for x in (0..bw).step_by(UNIT_MI) {
+                builder.translation.chroma[masked as usize] |=
+                    McUnits::bit((bx - ox + x) as usize, (by - oy + y) as usize);
+            }
         }
     }
 
@@ -318,7 +361,7 @@ impl Capture {
     ) {
         let Ok(builder) = &mut self.0 else { return };
         if !same_chroma_leaf {
-            builder.translation &= !(PLAIN_CHROMA | BACP_CHROMA);
+            builder.translation.chroma = [0; 2];
         }
         if bx < 0 || by < 0 || bw <= 0 || bh <= 0 || b.seg_id as usize >= MAX_SEGMENTS {
             self.0 = Err(BlockMapError::Inconsistent);
@@ -437,7 +480,7 @@ impl Builder {
                     | unfiltered(1, header.deblock.level_u == 0)
                     | unfiltered(2, header.deblock.level_v == 0),
             },
-            translation: 0,
+            translation: McUnits::default(),
         })
     }
 
@@ -473,17 +516,8 @@ impl Builder {
         let translation = std::mem::take(&mut self.translation);
         let eligible = block.skip_txfm
             && matches!(block.prediction, Prediction::Inter | Prediction::Masked)
-            && match block.references {
-                [Some(BlockReference { scaled: false, .. }), None] => true,
-                [Some(_), _] => {
-                    block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE
-                }
-                _ => false,
-            };
-        let address = index as u32 | if eligible { translation } else { 0 };
-        if address == EMPTY {
-            return Err(Inconsistent);
-        }
+            && block.references[0].is_some()
+            && block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
         // Retain the actual leaf dimensions, clipping only the 4x4 lookup grid.
         let end = (col + block.width as usize / 4).min(*stride);
         for y in row..(row + block.height as usize / 4).min(rows) {
@@ -492,7 +526,18 @@ impl Builder {
             if span.iter().any(|&v| v != EMPTY) {
                 return Err(Inconsistent);
             }
-            span.fill(address);
+            for (i, chunk) in span.chunks_mut(UNIT_MI).enumerate() {
+                let flags = if eligible {
+                    translation.flags(i * UNIT_MI, y - row)
+                } else {
+                    0
+                };
+                let address = index as u32 | flags;
+                if address == EMPTY {
+                    return Err(Inconsistent);
+                }
+                chunk.fill(address);
+            }
         }
         blocks.push(block);
         Ok(())
@@ -579,10 +624,10 @@ impl Block {
         let wedge = inter.comp_type == CompInterType::Wedge as u8;
         let masked = self.prediction == Masked
             && (wedge || builder.sampling.unfiltered & 1 != 0)
-            && builder.translation & PLAIN_LUMA != 0
+            && builder.translation.luma[0] != 0
             && self.skip_txfm
             && self.references[1].is_some()
-            && self.width.max(self.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
+            && self.width.max(self.height) <= SamplePlan::MAX_EXPLICIT_MASK_LUMA_SIDE;
         if self.prediction == Inter || masked {
             use FilterMode::*;
             if masked && wedge {
