@@ -209,7 +209,7 @@ impl BlockMap {
     /// Prepare both inputs before combining, even for a zero weight.
     /// For chroma, also prepare the luma pairs at the positions returned
     /// by [SamplePlan::mask_luma_points] before applying a difference mask.
-    /// Excludes refinement. Explicit masks require an unsplit luma leaf.
+    /// Excludes refinement. Wedge masks require an unsplit luma leaf.
     pub fn compound_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, [SamplePlan; 2])> {
         let (block, mut first, masked) = self.input_at(plane, x, y, Some(0))?;
         let (_, mut second, _) = self.input_at(plane, x, y, Some(1))?;
@@ -627,7 +627,9 @@ impl Block {
             && builder.translation.luma[0] != 0
             && self.skip_txfm
             && self.references[1].is_some()
-            && self.width.max(self.height) <= SamplePlan::MAX_EXPLICIT_MASK_LUMA_SIDE;
+            // §5.20.7.16. Wedge_Bits is zero on split leaves, where
+            // comp_group_idx selects the difference mask directly.
+            && (!wedge || self.width.max(self.height) <= SamplePlan::MAX_WEDGE_LUMA_SIDE);
         if self.prediction == Inter || masked {
             use FilterMode::*;
             if masked && wedge {

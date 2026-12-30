@@ -45,6 +45,13 @@ fn integer(plan: SamplePlan) -> SampleTap {
     read.unwrap()
 }
 
+fn read_sample(pic: &Picture, plane: usize, x: u32, y: u32) -> Option<u16> {
+    let (x, y) = (x as usize, y as usize);
+    pic.plane_row_u16(plane, y)
+        .and_then(|row| row.get(x).copied())
+        .or_else(|| pic.plane_row_u8(plane, y)?.get(x).copied().map(u16::from))
+}
+
 fn same_pixels(a: &Picture, b: &Picture) {
     for plane in 0..3 {
         assert!(a.plane_rows_bytes(plane).eq(b.plane_rows_bytes(plane)));
@@ -1044,6 +1051,98 @@ fn difference_mask_uses_both_unrounded_luma_inputs_on_every_plane() {
 }
 
 #[test]
+fn split_difference_masks_use_both_luma_inputs_of_the_consuming_leaf() {
+    // AVM 1.0.0, decode order 0,4,2,1,3. Same signal as scaled-large-pair
+    // with --enable-masked-comp=1 --enable-diff-wtd-comp=1. Raw SHA-256
+    // 81033a61a578a3f973eff1f5fb69ded7e058ef77e7f191f616bf1db072a1e64f.
+    // The lossless cases reuse bit_exact_split_lossless_difference_masks.
+    let scaled = &include_bytes!("data/difference-split-scaled.obu")[..];
+    let i420 = include_bytes!("data/difference-lossless-420.obu");
+    let i422 = include_bytes!("data/difference-lossless-422.obu");
+    for threads in [1, 4] {
+        for (data, slots, plane, x, y, weights, first, expected) in [
+            (i420.as_slice(), [0, 1], 1, 31, 31, &[43; 4][..], 43, 118),
+            (i420, [0, 1], 1, 32, 32, &[42; 4], 42, 121),
+            (i422, [0, 1], 2, 32, 64, &[42; 2], 42, 113),
+            (scaled, [1, 0], 2, 32, 32, &[25, 24, 24, 24], 24, 542),
+            // A tie in a 64x128 leaf. The scaled input changes legs.
+            (scaled, [1, 0], 1, 75, 30, &[25, 25, 26, 26], 26, 533),
+            (scaled, [0, 2], 1, 64, 32, &[26; 4], 26, 596),
+        ] {
+            let mut d = decoder(data, threads, true);
+            let refs: Vec<_> = (0..=*slots.iter().max().unwrap())
+                .map(|_| d.get_picture().unwrap())
+                .collect();
+            let (pic, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+            let map = map.unwrap();
+            drop(d);
+            assert!(map.retained_bytes() <= LIMIT);
+            let (leaf, plans) = map.compound_at(plane, x, y).unwrap();
+            assert_eq!(leaf.prediction, Prediction::Masked);
+            assert_eq!(
+                (leaf.width, leaf.height),
+                (if x < 64 { 128 } else { 64 }, 128)
+            );
+            assert_eq!(leaf.references.map(|r| r.unwrap().slot), slots);
+            let inverted = data == scaled;
+            let prepare = |plane, plans: [SamplePlan; 2]| {
+                [0, 1].map(|i| {
+                    let plan = plans[i];
+                    assert_eq!(plan.ref_list(), Some(i as u8));
+                    assert_eq!(plan.scaled_grid().is_some(), inverted && slots[i] == 0);
+                    plan.prepare(|tap| {
+                        read_sample(&refs[usize::from(slots[i])], plane, tap.at.0, tap.at.1)
+                    })
+                    .unwrap()
+                })
+            };
+            let [a, b] = prepare(plane, plans);
+            assert_eq!(a.combine(b), None);
+            let luma: Vec<_> = plans[0]
+                .mask_luma_points()
+                .enumerate()
+                .map(|(i, (u, v))| {
+                    let (owner, pair) = map.compound_at(0, u, v).unwrap();
+                    assert_eq!(owner, leaf);
+                    let [left, right] = prepare(0, pair);
+                    let luma_sample = left.combine(right).unwrap();
+                    assert_eq!(
+                        luma_sample.inputs[0],
+                        CompoundBlend::DifferenceMask {
+                            weight: weights[i],
+                            inverted
+                        }
+                    );
+                    assert_eq!(Some(luma_sample.value), read_sample(&pic, 0, u, v));
+                    [left, right]
+                })
+                .collect();
+            assert_eq!(luma.len(), weights.len());
+            assert_eq!(a.combine_with_luma(b, &luma[1..]), None);
+            let result = a.combine_with_luma(b, &luma).unwrap();
+            assert_eq!(
+                result.inputs[0],
+                CompoundBlend::DifferenceMask {
+                    weight: first,
+                    inverted
+                }
+            );
+            assert_eq!(result.value, expected);
+            assert_eq!(read_sample(&pic, plane, x, y), Some(expected));
+            if map.coded_width == 191 {
+                // The final chroma column cannot supply a complete luma footprint.
+                let (_, edge) = map.compound_at(1, 95, 0).unwrap();
+                assert!(
+                    edge[0]
+                        .mask_luma_points()
+                        .any(|(x, y)| map.compound_at(0, x, y).is_none())
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn wedge_uses_the_decoded_sign_and_component_grid_without_luma_probes() {
     // AVM 1.0.0, five frames. Two analytic textures flank a middle
     // frame blended with AVM's masks. Decode order 0,4,2,1,3. The first
@@ -1055,11 +1154,6 @@ fn wedge_uses_the_decoded_sign_and_component_grid_without_luma_probes() {
     let scaled = include_bytes!("data/wedge-420-10.obu");
     let half = include_bytes!("data/wedge-422-10.obu");
     let full = include_bytes!("data/wedge-444-8.obu");
-    let read = |pic: &Picture, p, x, y| {
-        pic.plane_row_u16(p, y)
-            .and_then(|row| row.get(x).copied())
-            .or_else(|| pic.plane_row_u8(p, y)?.get(x).copied().map(u16::from))
-    };
     for threads in [1, 4] {
         for (data, resampled, samples) in [
             (
@@ -1108,7 +1202,7 @@ fn wedge_uses_the_decoded_sign_and_component_grid_without_luma_probes() {
                     assert_eq!(plan.ref_list(), Some(i as u8));
                     assert_eq!(plan.scaled_grid().is_some(), resampled);
                     assert_eq!(plan.mask_luma_points().len(), 0);
-                    plan.prepare(|tap| read(&refs[i], p, tap.at.0 as usize, tap.at.1 as usize))
+                    plan.prepare(|tap| read_sample(&refs[i], p, tap.at.0, tap.at.1))
                         .unwrap()
                 });
                 assert_eq!([a.interpolated(), b.interpolated()], raw);
@@ -1126,7 +1220,7 @@ fn wedge_uses_the_decoded_sign_and_component_grid_without_luma_probes() {
                     })
                 );
                 assert_eq!(result.value, expected);
-                assert_eq!(read(&picture, p, x as usize, y as usize), Some(expected));
+                assert_eq!(read_sample(&picture, p, x, y), Some(expected));
             }
             if resampled {
                 // Adjacent 8x16 wedge leaf carries coded residuals.

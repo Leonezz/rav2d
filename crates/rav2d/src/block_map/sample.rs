@@ -152,8 +152,8 @@ const _: () = assert!(NUM_REF_FRAMES * REFS_PER_FRAME <= u8::MAX as usize + 1);
 impl SamplePlan {
     /// Maximum AV2 luma prediction side, including split kernel calls.
     pub const MAX_FRACTIONAL_LUMA_SIDE: u32 = 256;
-    /// Explicit wedge and difference masks still require an unsplit leaf.
-    pub const MAX_EXPLICIT_MASK_LUMA_SIDE: u32 = 64;
+    /// Maximum wedge side (§5.20.7.16, Wedge_Bits).
+    pub const MAX_WEDGE_LUMA_SIDE: u32 = 64;
 
     pub(super) fn new(
         map: &BlockMap,
