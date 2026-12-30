@@ -37,7 +37,8 @@ pub struct BlockReference {
     /// The reference has a different coded extent. In this case the raw
     /// vector alone does not give the displacement between picture grids.
     pub scaled: bool,
-    /// Omitted for warp and subblock refinement. A masked leaf reports
+    /// Omitted on a warp leg and for subblock refinement. A mixed pair
+    /// reports only its observed translation. A masked leaf reports
     /// translations only for an observed wedge or difference mask.
     pub translation: Option<Translation>,
 }
@@ -121,8 +122,8 @@ struct Storage {
     stride: usize,
     cells: Vec<u32>,
     blocks: Vec<Block>,
-    // Sorted by (leaf index << 1) | reference list. A single-source leaf
-    // uses one entry, a compound leaf two, a translation none.
+    // Sorted by (leaf index << 1) | reference list. Only warp legs
+    // have entries. A mixed pair can have just a list-1 entry.
     affine: Vec<(u32, affine::Model)>,
     // Unpadded luma sizes for scaled references. Charged once in FIXED_BYTES.
     scaled_sizes: [[u32; 2]; REFS_PER_FRAME],
@@ -238,7 +239,7 @@ impl BlockMap {
         leg: Option<u8>,
     ) -> Option<(&Block, SamplePlan, bool)> {
         let (block, sub, masked, _) = self.observed(plane, x, y, leg)?;
-        let plan = SamplePlan::new(self, block, plane, [x, y], sub, leg)?;
+        let plan = SamplePlan::new(self, block, plane, [x, y], sub, leg, None)?;
         Some((block, plan, masked))
     }
 
@@ -296,6 +297,7 @@ struct Builder {
     storage: Storage,
     max_block_bytes: usize,
     models: [Option<affine::Model>; 2],
+    warp_pair: Option<[bool; 2]>,
     global_warp: [u8; REFS_PER_FRAME],
     sampling: Sampling,
     units: McUnits,
@@ -515,6 +517,7 @@ impl Builder {
             },
             max_block_bytes,
             models: [None; 2],
+            warp_pair: None,
             global_warp: fc.gmv_warp_allowed,
             sampling: Sampling {
                 bit_depth: fc.cur_pic.p.bpc as u8,
@@ -546,14 +549,15 @@ impl Builder {
         }
         let index = blocks.len();
         let units = std::mem::take(&mut self.units);
-        let [first, second] = std::mem::take(&mut self.models);
+        let models = std::mem::take(&mut self.models);
+        let pair = self.warp_pair.take();
         let mut eligible = block.skip_txfm
             && block.references[0].is_some()
             && block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
         if eligible
             && block.prediction == Prediction::Warp
-            && block.references[1].is_some() == second.is_some()
-            && let Some(first) = first
+            && block.references[1].is_some() == pair.is_some()
+            && models.each_ref().map(Option::is_some) == pair.unwrap_or([true, false])
             && ((units.luma[0] != 0 && self.sampling.unfiltered & 1 != 0)
                 || (units.chroma[0] != 0 && self.sampling.unfiltered & 6 != 0))
         {
@@ -562,7 +566,8 @@ impl Builder {
                 .saturating_sub(blocks.capacity().max(index + 1) * size_of::<Block>());
             // GLOBAL_GLOBALMV uses a minimum 8x8 leaf, so the existing
             // one-entry-per-4x4-cell upper bound still holds.
-            for (list, model) in [Some(first), second].into_iter().flatten().enumerate() {
+            for (list, model) in models.into_iter().enumerate() {
+                let Some(model) = model else { continue };
                 reserve_next(affine, bytes, cells.len(), 1)?;
                 affine.push(((index as u32) << 1 | list as u32, model));
             }
@@ -685,7 +690,11 @@ impl Block {
             // §5.20.7.16. Wedge_Bits is zero on split leaves, where
             // comp_group_idx selects the difference mask directly.
             && (!wedge || self.width.max(self.height) <= SamplePlan::MAX_WEDGE_LUMA_SIDE);
-        if self.prediction == Inter || masked {
+        let mixed = self.prediction == Warp
+            && self.skip_txfm
+            && builder.warp_pair.is_some_and(|[a, b]| a != b)
+            && (builder.units.luma[0] != 0 || builder.units.chroma[0] != 0);
+        if self.prediction == Inter || masked || mixed {
             use FilterMode::*;
             if masked && wedge {
                 let code = inter
@@ -707,8 +716,11 @@ impl Block {
                 .get(inter.filter as usize)
                 .copied();
         }
-        if matches!(self.prediction, Inter | InterIntra | BruCopy) || masked {
+        if matches!(self.prediction, Inter | InterIntra | BruCopy) || masked || mixed {
             for (i, reference) in self.references.iter_mut().enumerate() {
+                if mixed && builder.warp_pair.is_some_and(|pair| pair[i]) {
+                    continue;
+                }
                 if let Some(r) = reference {
                     // SAFETY: both views of Mv have the same initialized bits.
                     let mv = unsafe { inter.mv[i].c };

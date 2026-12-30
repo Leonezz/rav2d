@@ -1,7 +1,7 @@
 //! Single and equal-average affine predictions (§§7.13.3.14, 7.13.3.19–20).
 
 use super::sample::{Axis, PreparedSample, WarpInput, load_inputs, load_tap};
-use super::{Block, BlockMap, Capture, Prediction, SampleTap};
+use super::{Block, BlockMap, Capture, Prediction, SamplePlan, SampleTap};
 use crate::headers::WarpedMotionParams;
 use crate::levels::BlockSize;
 use crate::pixel::{BitDepth, BitDepth8, BitDepth16, Pixel};
@@ -48,6 +48,15 @@ pub(super) struct Model {
 const _: () = assert!(size_of::<Model>() <= 36);
 
 impl Capture {
+    // Record dispatch explicitly. Absence of a captured warp model alone
+    // never establishes that the other leg used translation.
+    pub(crate) fn warp_pair(&mut self, selected: [bool; 2]) -> bool {
+        let Ok(builder) = &mut self.0 else {
+            return false;
+        };
+        *builder.warp_pair.get_or_insert(selected) == selected
+    }
+
     /// A split leaf keeps one matrix per list. Each component must consistently
     /// use one kind of filter and the same MC chunk geometry.
     pub(crate) fn warp(
@@ -104,6 +113,32 @@ impl BlockMap {
         let (block, a) = self.warp_at(plane, x, y, Some(0))?;
         let (_, b) = self.warp_at(plane, x, y, Some(1))?;
         Some((block, [a, b]))
+    }
+
+    /// One translation and one global warp with equal averaging. Plans
+    /// are returned by kind. Use their ref_list() values to prepare and
+    /// combine both legs from this query in the original reference order.
+    pub fn mixed_affine_at(
+        &self,
+        plane: usize,
+        x: u32,
+        y: u32,
+    ) -> Option<(&Block, SamplePlan, AffinePlan)> {
+        let (block, sub, false, _) = self.observed(plane, x, y, Some(0))? else {
+            return None;
+        };
+        let [a, b] = block.references;
+        let list = match (a?.translation, b?.translation) {
+            (Some(_), None) => 0,
+            (None, Some(_)) => 1,
+            _ => return None,
+        };
+        let (_, mut warp) = self.warp_at(plane, x, y, Some(1 - list))?;
+        let input = warp.compound.as_mut()?;
+        input.bind_translation(self, block, warp.matrix)?;
+        let translation =
+            SamplePlan::new(self, block, plane, [x, y], sub, Some(list), Some(input))?;
+        Some((block, translation, warp))
     }
 
     fn warp_at(

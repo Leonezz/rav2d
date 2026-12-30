@@ -1,6 +1,6 @@
 //! Per-sample evidence for translational prediction (§§7.13.3.16–18).
 
-use super::{Block, BlockMap, BlockReference, FilterMode, Prediction};
+use super::{Block, BlockMap, BlockReference, FilterMode, Prediction, Translation};
 use crate::decode::{self, CWP_EQUAL, CWP_WEIGHTING_FACTOR, emulated_axis};
 use crate::headers::{NUM_REF_FRAMES, REFS_PER_FRAME};
 use crate::mc;
@@ -92,6 +92,7 @@ enum BlendPlan {
     WarpAverage {
         sources: [u8; 2],
         plane: u8,
+        mixed: Option<MixedPair>,
     },
     ImplicitMask {
         first: u8,
@@ -184,12 +185,28 @@ fn source_key(reference: BlockReference) -> Option<u8> {
     u8::try_from(usize::from(reference.slot) * REFS_PER_FRAME + usize::from(reference.ref_idx)).ok()
 }
 
+// The transform, actual translation and their grids must agree even when
+// two different predictions use the same ranked references and DPB slots.
+// This is per-query state, never retained in the leaf or the frame map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MixedPair {
+    matrix: [i32; 6],
+    translation: Translation,
+    filter: FilterMode,
+    warp_list: u8,
+    subsampling: [u8; 2],
+    block: [u32; 4],
+    current: [u32; 2],
+    references: [[u32; 2]; 2],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WarpInput {
     pub(super) leg: u8,
     at: [u16; 2],
     plane: u8,
     sources: [u8; 2],
+    mixed: Option<MixedPair>,
 }
 
 impl WarpInput {
@@ -200,7 +217,47 @@ impl WarpInput {
             at: [u16::try_from(x).ok()?, u16::try_from(y).ok()?],
             plane: plane as u8,
             sources: [source_key(a?)?, source_key(b?)?],
+            mixed: None,
         })
+    }
+
+    pub(super) fn bind_translation(
+        &mut self,
+        map: &BlockMap,
+        block: &Block,
+        matrix: [i32; 6],
+    ) -> Option<()> {
+        let current = [map.coded_width, map.coded_height];
+        let size = |r: BlockReference| {
+            if r.scaled {
+                map.storage
+                    .scaled_sizes
+                    .get(usize::from(r.ref_idx))
+                    .copied()
+            } else {
+                Some(current)
+            }
+        };
+        let [a, b] = block.references;
+        self.mixed = Some(MixedPair {
+            matrix,
+            translation: block.references[usize::from(1 - self.leg)]?.translation?,
+            filter: block.interpolation_filter?,
+            warp_list: self.leg,
+            subsampling: [map.sampling.ss_hor, map.sampling.ss_ver],
+            block: [block.x, block.y, block.width, block.height],
+            current,
+            references: [size(a?)?, size(b?)?],
+        });
+        Some(())
+    }
+
+    fn blend(self) -> BlendPlan {
+        BlendPlan::WarpAverage {
+            sources: self.sources,
+            plane: self.plane,
+            mixed: self.mixed,
+        }
     }
 
     pub(super) fn prepare(self, raw: i16, bit_depth: u8) -> PreparedSample {
@@ -210,10 +267,7 @@ impl WarpInput {
             source: self.sources[usize::from(self.leg)],
             bit_depth,
             leg: self.leg,
-            blend: BlendPlan::WarpAverage {
-                sources: self.sources,
-                plane: self.plane,
-            },
+            blend: self.blend(),
         }
     }
 }
@@ -231,6 +285,7 @@ impl SamplePlan {
         point: [u32; 2],
         sub: [i32; 2],
         leg: Option<u8>,
+        mixed: Option<&WarpInput>,
     ) -> Option<Self> {
         let reference = block.references[usize::from(leg.unwrap_or(0))]?;
         let mv = reference.translation?;
@@ -325,6 +380,7 @@ impl SamplePlan {
                     plane: plane as u8,
                 }
             }
+            (Prediction::Warp, CWP_EQUAL) => mixed?.blend(),
             (Prediction::Inter, CWP_EQUAL) => BlendPlan::EqualAverage,
             (Prediction::Inter, first)
                 if leg.is_some() && CWP_WEIGHTING_FACTOR.iter().any(|row| row.contains(&first)) =>
@@ -450,7 +506,8 @@ impl SamplePlan {
     }
 
     /// Unrounded input for [PreparedSample::combine]. Only plans from
-    /// [super::BlockMap::compound_at] can be used for this operation.
+    /// [super::BlockMap::compound_at] or [super::BlockMap::mixed_affine_at]
+    /// can be used for this operation.
     pub fn prepare(&self, read: impl FnMut(SampleTap) -> Option<u16>) -> Option<PreparedSample> {
         let leg = self.leg?;
         match self.bit_depth {

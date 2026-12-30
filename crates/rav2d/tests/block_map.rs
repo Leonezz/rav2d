@@ -147,6 +147,7 @@ fn segment_deltas_edge_padding_and_implied_refinement() {
     let block = refined.at(8, 16).unwrap();
     assert_eq!(refined.compound_at(0, 8, 16), None);
     assert_eq!(refined.compound_affine_at(0, 8, 16), None);
+    assert_eq!(refined.mixed_affine_at(0, 8, 16), None);
     assert_eq!(
         (block.inter_mode, block.prediction),
         (Some(18), Prediction::Refined)
@@ -555,6 +556,8 @@ fn compound_warp_preserves_aliases_and_rejects_residuals() {
         .enumerate()
     {
         assert_eq!(map.compound_affine_at(pl, 0, 0), None);
+        assert_eq!(map.mixed_affine_at(pl, 0, 0), None);
+        assert_eq!(map.mixed_affine_at(pl, 0, 8), None);
         let (leaf, plans) = map.compound_affine_at(pl, 0, 8).unwrap();
         assert_eq!(leaf.references[0], leaf.references[1]);
         assert_eq!(plans[0].matrix(), plans[1].matrix());
@@ -565,6 +568,95 @@ fn compound_warp_preserves_aliases_and_rejects_residuals() {
         assert_eq!([a, b].map(|input| input.interpolated()), [q4; 2]);
         assert_eq!(a.combine(b).unwrap().value, expected);
         assert_eq!(Some(expected), read_sample(&pic, pl, 0, 8));
+    }
+}
+
+#[test]
+fn mixed_global_predictions_follow_dispatch_in_either_list_order() {
+    // In frame 2 replace one 18-bit GM record by is_global = 0. Repack
+    // the zero alignment and OBU length, keeping every tile byte intact.
+    let decode = |tail: [u8; 3]| {
+        let mut data = include_bytes!("data/global-warp.obu").to_vec();
+        let start = data.len() - 238;
+        assert_eq!(&data[start + 9..start + 14], &[0xc4, 4, 0x30, 1, 0]);
+        data[start] = 234;
+        data.splice(start + 9..start + 14, tail);
+        let mut d = decoder(&data, 1, true);
+        let refs = [d.get_picture().unwrap(), d.get_picture().unwrap()];
+        let (output, m) = d.get_picture_with_blocks(LIMIT).unwrap();
+        (refs, output, m.unwrap())
+    };
+    // MC inputs in list order and AVM v1.0.0 reconstruction.
+    for (t, tail, q4, values) in [
+        (
+            0,
+            [0x60, 2, 0],
+            [[1904, 2915], [2288, 1896], [2496, 1083]],
+            [151, 131, 112],
+        ),
+        (
+            1,
+            [0xc4, 4, 0],
+            [[2948, 2608], [1908, 2304], [1056, 1856]],
+            [174, 132, 91],
+        ),
+    ] {
+        let (refs, output, map) = decode(tail);
+        let prepare = |pl, x, y| {
+            let (leaf, trans, warp) = map.mixed_affine_at(pl, x, y).unwrap();
+            assert_eq!(leaf.prediction, Prediction::Warp);
+            assert!(map.affine_at(pl, x, y).is_none() && map.sample_at(pl, x, y).is_none());
+            assert!(
+                map.compound_at(pl, x, y).is_none() && map.compound_affine_at(pl, x, y).is_none()
+            );
+            let legs = leaf.references.map(Option::unwrap);
+            assert_eq!(legs.map(|r| (r.ref_idx, r.slot)), [(0, 0), (1, 1)]);
+            assert_eq!(trans.ref_list(), Some(t as u8));
+            assert_eq!(warp.ref_list(), Some(1 - t as u8));
+            assert_eq!(legs[t].translation, Some(Translation { dx_8: 0, dy_8: 0 }));
+            assert!(legs[1 - t].translation.is_none());
+            assert_eq!(warp.source(), AffineSource::Global);
+            assert_eq!(
+                matches!(warp.kernel(), WarpKernel::Affine8x8 { .. }),
+                pl == 0
+            );
+            assert_eq!(trans.predict(|_| unreachable!()), None);
+            assert_eq!(warp.predict(|_| unreachable!()), None);
+            assert_eq!(trans.prepare(|_| None), None);
+            assert_eq!(warp.prepare(|_| None), None);
+            [0, 1].map(|i| {
+                let read = |tap: SampleTap| read_sample(&refs[i], pl, tap.at.0, tap.at.1);
+                if i == t {
+                    trans.prepare(read)
+                } else {
+                    warp.prepare(read)
+                }
+                .unwrap()
+            })
+        };
+        for (pl, y) in [(0, 8), (1, 4), (2, 4)] {
+            let pair = prepare(pl, 0, y);
+            assert_eq!(pair.map(|p| p.interpolated()), q4[pl]);
+            let [a, b] = pair;
+            let blend = a.combine(b).unwrap();
+            assert_eq!(blend.inputs, [CompoundBlend::EqualAverage; 2]);
+            assert_eq!(blend.value, values[pl]);
+            assert_eq!(Some(blend.value), read_sample(&output, pl, 0, y));
+            assert_eq!(b.combine(a), None);
+        }
+        assert_eq!(prepare(1, 0, 4)[0].combine(prepare(2, 0, 4)[1]), None);
+        assert_eq!(prepare(0, 0, 8)[0].combine(prepare(0, 1, 8)[1]), None);
+        if t == 0 {
+            // Same slots, grid and address, different signalled translation
+            // term of the second reference's global matrix.
+            let (_, _, other) = decode([0x60, 2, 0x20]);
+            let (_, _, warp) = other.mixed_affine_at(0, 0, 8).unwrap();
+            let second = warp
+                .prepare(|t| read_sample(&refs[1], 0, t.at.0, t.at.1))
+                .unwrap();
+            assert_eq!(second.interpolated(), 2949);
+            assert_eq!(prepare(0, 0, 8)[0].combine(second), None);
+        }
     }
 }
 

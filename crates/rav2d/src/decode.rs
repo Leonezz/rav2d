@@ -12325,14 +12325,17 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         && motion_mode == MotionMode::Translation as u8
         && recon.coef_source != CoefSource::Consume;
     #[cfg(feature = "block-map")]
-    let trace_warp = recon.capture.is_some()
-        && recon.coef_source != CoefSource::Consume
+    let trace_warp = recon.coef_source != CoefSource::Consume
         && !is_opfl
         && inter_mode == CompInterPredMode::GlobalMvGlobalMv as u8
         && motion_mode == MotionMode::Translation as u8
-        && warp_use == [true; 2]
+        && warp_use.contains(&true)
         && comp_type == crate::levels::CompInterType::Avg as u8
-        && cwp_idx == i32::from(CWP_EQUAL);
+        && cwp_idx == i32::from(CWP_EQUAL)
+        && recon
+            .capture
+            .as_mut()
+            .is_some_and(|(capture, _)| capture.warp_pair(warp_use));
     #[cfg(feature = "block-map")]
     let trace_masked = trace_translation
         && (comp_type == crate::levels::CompInterType::Wedge as u8
