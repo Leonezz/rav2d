@@ -1,6 +1,6 @@
 //! Per-sample evidence for translational prediction (§§7.13.3.16–18).
 
-use super::{Block, BlockMap, FilterMode, Prediction};
+use super::{Block, BlockMap, BlockReference, FilterMode, Prediction};
 use crate::decode::{self, CWP_EQUAL, CWP_WEIGHTING_FACTOR, emulated_axis};
 use crate::headers::{NUM_REF_FRAMES, REFS_PER_FRAME};
 use crate::mc;
@@ -87,6 +87,12 @@ pub struct CompoundSample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlendPlan {
     EqualAverage,
+    // Keep a compound warp distinct from a pair of translations. Both
+    // inputs must describe the same ordered local references and plane.
+    WarpAverage {
+        sources: [u8; 2],
+        plane: u8,
+    },
     ImplicitMask {
         first: u8,
     },
@@ -172,6 +178,45 @@ pub struct SamplePlan {
 }
 
 const _: () = assert!(NUM_REF_FRAMES * REFS_PER_FRAME <= u8::MAX as usize + 1);
+
+// Bind the local selection and its DPB slot in one byte.
+fn source_key(reference: BlockReference) -> Option<u8> {
+    u8::try_from(usize::from(reference.slot) * REFS_PER_FRAME + usize::from(reference.ref_idx)).ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WarpInput {
+    pub(super) leg: u8,
+    at: [u16; 2],
+    plane: u8,
+    sources: [u8; 2],
+}
+
+impl WarpInput {
+    pub(super) fn new(block: &Block, plane: usize, [x, y]: [u32; 2], leg: u8) -> Option<Self> {
+        let [a, b] = block.references;
+        Some(Self {
+            leg,
+            at: [u16::try_from(x).ok()?, u16::try_from(y).ok()?],
+            plane: plane as u8,
+            sources: [source_key(a?)?, source_key(b?)?],
+        })
+    }
+
+    pub(super) fn prepare(self, raw: i16, bit_depth: u8) -> PreparedSample {
+        PreparedSample {
+            raw,
+            at: self.at,
+            source: self.sources[usize::from(self.leg)],
+            bit_depth,
+            leg: self.leg,
+            blend: BlendPlan::WarpAverage {
+                sources: self.sources,
+                plane: self.plane,
+            },
+        }
+    }
+}
 
 impl SamplePlan {
     /// Maximum AV2 luma prediction side, including split kernel calls.
@@ -297,12 +342,7 @@ impl SamplePlan {
             leg,
             blend,
             at: [u16::try_from(point[0]).ok()?, u16::try_from(point[1]).ok()?],
-            // Bind each luma leg to both the local selection and its DPB
-            // slot without increasing the size of a prepared input.
-            source: u8::try_from(
-                usize::from(reference.slot) * REFS_PER_FRAME + usize::from(reference.ref_idx),
-            )
-            .ok()?,
+            source: source_key(reference)?,
             origin,
             phase,
             extent,
@@ -668,7 +708,7 @@ impl PreparedSample {
                 mc::w_avg(bd, &mut dst, 1, &a, &b, 1, 1, i32::from(first));
                 [first, 16 - first].map(|weight| CompoundBlend::Cwp { weight, inherited })
             }
-            BlendPlan::EqualAverage => {
+            BlendPlan::EqualAverage | BlendPlan::WarpAverage { .. } => {
                 mc::avg(bd, &mut dst, 1, &a, &b, 1, 1);
                 [CompoundBlend::EqualAverage; 2]
             }

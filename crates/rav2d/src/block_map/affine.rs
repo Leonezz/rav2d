@@ -1,6 +1,6 @@
-//! One unblended single-reference affine prediction (§§7.13.3.19–20).
+//! Single and equal-average affine predictions (§§7.13.3.14, 7.13.3.19–20).
 
-use super::sample::{Axis, load_inputs, load_tap};
+use super::sample::{Axis, PreparedSample, WarpInput, load_inputs, load_tap};
 use super::{Block, BlockMap, Capture, Prediction, SampleTap};
 use crate::headers::WarpedMotionParams;
 use crate::levels::BlockSize;
@@ -48,10 +48,11 @@ pub(super) struct Model {
 const _: () = assert!(size_of::<Model>() <= 36);
 
 impl Capture {
-    /// A split leaf keeps one matrix. Each component must consistently
+    /// A split leaf keeps one matrix per list. Each component must consistently
     /// use one kind of filter and the same MC chunk geometry.
     pub(crate) fn warp(
         &mut self,
+        list: usize,
         wmp: &WarpedMotionParams,
         local: bool,
         plane: usize,
@@ -66,7 +67,7 @@ impl Capture {
         } else {
             AffineSource::Global
         };
-        let model = builder.model.get_or_insert(Model {
+        let model = builder.models[list].get_or_insert(Model {
             matrix: wmp.matrix,
             shear: wmp.abcd,
             source,
@@ -88,14 +89,40 @@ impl BlockMap {
     /// Actual affine or extended prediction at one coded component sample.
     /// Excludes blended prediction, residuals and filtering.
     pub fn affine_at(&self, plane: usize, x: u32, y: u32) -> Option<(&Block, AffinePlan)> {
-        let (block, sub, false, index) = self.observed(plane, x, y, None)? else {
+        self.warp_at(plane, x, y, None)
+    }
+
+    /// Two observed global warps with equal averaging. Each leg can use
+    /// a different matrix, kernel and grid. Use [AffinePlan::prepare] for
+    /// both in list order, then [PreparedSample::combine] once per sample.
+    pub fn compound_affine_at(
+        &self,
+        plane: usize,
+        x: u32,
+        y: u32,
+    ) -> Option<(&Block, [AffinePlan; 2])> {
+        let (block, a) = self.warp_at(plane, x, y, Some(0))?;
+        let (_, b) = self.warp_at(plane, x, y, Some(1))?;
+        Some((block, [a, b]))
+    }
+
+    fn warp_at(
+        &self,
+        plane: usize,
+        x: u32,
+        y: u32,
+        list: Option<u8>,
+    ) -> Option<(&Block, AffinePlan)> {
+        let (block, sub, false, index) = self.observed(plane, x, y, list)? else {
             return None;
         };
         if block.prediction != Prediction::Warp {
             return None;
         }
+        let leg = list.unwrap_or(0);
+        let key = index << 1 | u32::from(leg);
         let models = &self.storage.affine;
-        let i = models.binary_search_by_key(&index, |entry| entry.0).ok()?;
+        let i = models.binary_search_by_key(&key, |entry| entry.0).ok()?;
         let model = models[i].1;
         let branch = model.branches[usize::from(plane != 0)]?;
         let side = if branch == Branch::Affine { 8 } else { 4 };
@@ -107,7 +134,7 @@ impl BlockMap {
             unit[axis] = pos - offset;
             point[axis] = offset as i32;
         }
-        let r = block.references[0]?;
+        let r = block.references[usize::from(leg)]?;
         let current = [self.coded_width, self.coded_height];
         // Use the original padded MC grid. Public map dimensions alone
         // cannot establish the decoder's clipping window.
@@ -198,6 +225,10 @@ impl BlockMap {
                 origin,
                 projection,
                 bit_depth: self.sampling.bit_depth,
+                compound: match list {
+                    Some(leg) => Some(WarpInput::new(block, plane, [x, y], leg)?),
+                    None => None,
+                },
             },
         ))
     }
@@ -227,9 +258,15 @@ pub struct AffinePlan {
     origin: [i32; 2],
     projection: Projection,
     bit_depth: u8,
+    compound: Option<WarpInput>,
 }
 
 impl AffinePlan {
+    /// Reference order (0 or 1), None for a single prediction.
+    pub fn ref_list(&self) -> Option<u8> {
+        self.compound.map(|input| input.leg)
+    }
+
     pub fn source(&self) -> AffineSource {
         self.source
     }
@@ -293,19 +330,36 @@ impl AffinePlan {
 
     /// Supply one coded reference value per tap in row-major order. The
     /// horizontal phase can change on every row. Each axis sums to 128.
+    /// Compound inputs have no independently rounded result.
     pub fn predict(&self, read: impl FnMut(SampleTap) -> Option<u16>) -> Option<u16> {
+        if self.compound.is_some() {
+            return None;
+        }
+        u16::try_from(self.filter(read)?).ok()
+    }
+
+    /// Preserve four fractional bits for an observed equal-average pair.
+    /// A single prediction cannot be prepared for blending.
+    pub fn prepare(&self, read: impl FnMut(SampleTap) -> Option<u16>) -> Option<PreparedSample> {
+        let input = self.compound?;
+        Some(input.prepare(self.filter(read)?, self.bit_depth))
+    }
+
+    // A single output is already clipped to 8 or 10 bits. A compound
+    // input stays in the decoder's signed, biased intermediate format.
+    fn filter(&self, read: impl FnMut(SampleTap) -> Option<u16>) -> Option<i16> {
         match self.bit_depth {
-            8 => self.predict_with(BitDepth8, read),
-            10 => self.predict_with(BitDepth16::new(10), read),
+            8 => self.filter_with(BitDepth8, read),
+            10 => self.filter_with(BitDepth16::new(10), read),
             _ => None,
         }
     }
 
-    fn predict_with<BD: BitDepth>(
+    fn filter_with<BD: BitDepth>(
         &self,
         bd: BD,
         mut read: impl FnMut(SampleTap) -> Option<u16>,
-    ) -> Option<u16> {
+    ) -> Option<i16> {
         let (shear, [x, y], [mx, my]) = match self.projection {
             Projection::Affine {
                 shear,
@@ -319,8 +373,44 @@ impl AffinePlan {
             } => {
                 let axes = Self::extended_axes(phase_64, scaled.is_some());
                 let (src, off, stride) = load_inputs(bd, read, bounds, self.origin, axes)?;
-                let mut dst = [BD::Pixel::default()];
                 let [mx, my] = phase_64.map(i32::from);
+                if self.compound.is_some() {
+                    let mut tmp = [0i16];
+                    if let Some([dx, dy]) = scaled {
+                        mc::prep_8tap_scaled_unit(
+                            bd,
+                            &mut tmp,
+                            1,
+                            &src,
+                            off,
+                            stride as isize,
+                            1,
+                            1,
+                            mx << 4,
+                            my << 4,
+                            i32::from(dx),
+                            i32::from(dy),
+                            mc::EXT_WARP,
+                            [4, 4],
+                        );
+                    } else {
+                        mc::prep_8tap(
+                            bd,
+                            &mut tmp,
+                            1,
+                            &src,
+                            off,
+                            stride,
+                            1,
+                            1,
+                            mx,
+                            my,
+                            mc::EXT_WARP,
+                        );
+                    }
+                    return Some(tmp[0]);
+                }
+                let mut dst = [BD::Pixel::default()];
                 if let Some([dx, dy]) = scaled {
                     mc::put_8tap_scaled_unit(
                         bd,
@@ -353,7 +443,7 @@ impl AffinePlan {
                         mc::EXT_WARP,
                     );
                 }
-                return Some(dst[0].as_u16());
+                return Some(dst[0].as_u16() as i16);
             }
         };
         let [a, b, c, d] = shear.map(i32::from);
@@ -380,7 +470,11 @@ impl AffinePlan {
             }
             mid[j] = mc::warp_horizontal(&src, 3, horizontal, ib);
         }
-        Some(mc::warp_vertical(bd, &mid, 3, vertical, 1, ib).as_u16())
+        Some(if self.compound.is_some() {
+            mc::warp_vertical_prep(&mid, 3, vertical, 1, mc::prep_bias(bd) as i16)
+        } else {
+            mc::warp_vertical(bd, &mid, 3, vertical, 1, ib).as_u16() as i16
+        })
     }
 }
 
@@ -418,6 +512,7 @@ fn extended_rounding_and_collapsed_edges_select_actual_rows() {
                 scaled,
             },
             bit_depth: 10,
+            compound: None,
         };
         let mut loaded = 0;
         assert_eq!(

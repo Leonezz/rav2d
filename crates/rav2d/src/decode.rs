@@ -10848,7 +10848,8 @@ fn ext_warp_plane<BD: BitDepth>(
 /// buffer (stride `bw4*4`) for compound blending instead of writing u8 pixels.
 /// Identical addressing/emu-edge logic; only the per-8x8 kernel differs
 /// (`warp8x8t` vs `warp8x8`). Falls back to the ext-warp prep for non-affine /
-/// sub-8px (after subsampling) blocks.
+/// sub-8px (after subsampling) blocks. Returns whether the 8x8 kernel ran;
+/// callers recording the selected branch also require a present reference plane.
 #[allow(clippy::too_many_arguments)]
 fn warp_affine_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
     bd: BD,
@@ -10865,7 +10866,7 @@ fn warp_affine_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
     frame_bw: i32,
     frame_bh: i32,
     svc: [ScalableMotionParams; 2],
-) {
+) -> bool {
     let plss_ver = if pl != 0 { ss_ver } else { 0 };
     let plss_hor = if pl != 0 { ss_hor } else { 0 };
     let h_mul = 4 >> plss_hor;
@@ -10889,7 +10890,7 @@ fn warp_affine_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
             frame_bh,
             svc,
         );
-        return;
+        return false;
     }
     let mat = &wmp.matrix;
     let (width, height) = ref_plane_extent(ref_pic, plss_hor, plss_ver);
@@ -10902,7 +10903,7 @@ fn warp_affine_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
                 ref_stride * ref_plane_rows(ref_pic, pl),
             )
         },
-        None => return,
+        None => return false,
     };
 
     let blk_w = b_dim[0] as i32 * h_mul;
@@ -10970,6 +10971,7 @@ fn warp_affine_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
         }
         y += 8;
     }
+    true
 }
 
 /// Emulated-edge fetch for inter MC (recon_tmpl.c emu_edge): clamp source reads
@@ -12323,6 +12325,15 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         && motion_mode == MotionMode::Translation as u8
         && recon.coef_source != CoefSource::Consume;
     #[cfg(feature = "block-map")]
+    let trace_warp = recon.capture.is_some()
+        && recon.coef_source != CoefSource::Consume
+        && !is_opfl
+        && inter_mode == CompInterPredMode::GlobalMvGlobalMv as u8
+        && motion_mode == MotionMode::Translation as u8
+        && warp_use == [true; 2]
+        && comp_type == crate::levels::CompInterType::Avg as u8
+        && cwp_idx == i32::from(CWP_EQUAL);
+    #[cfg(feature = "block-map")]
     let trace_masked = trace_translation
         && (comp_type == crate::levels::CompInterType::Wedge as u8
             || comp_type == crate::levels::CompInterType::Seg as u8);
@@ -12344,6 +12355,8 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         let _len = crate::mc_neon::compound_tmp_len(w, h);
         let mut tmp = [vec![0i16; _len], vec![0i16; _len]];
         let mut opfl_bacp = false;
+        #[cfg(feature = "block-map")]
+        let mut warp_pair = trace_warp;
         if is_opfl {
             let w4 = imin(bw4, fi.bw - bx);
             let h4 = imin(bh4, fi.bh - by);
@@ -12351,7 +12364,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
         } else {
             for i in 0..2 {
                 if warp_use[i] {
-                    warp_affine_plane_prep_8bpc(
+                    let _affine = warp_affine_plane_prep_8bpc(
                         recon.bd,
                         &mut tmp[i],
                         w,
@@ -12367,6 +12380,10 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                         fi.bh,
                         recon.svc[refs[i] as usize],
                     );
+                    #[cfg(feature = "block-map")]
+                    if warp_pair && let Some((capture, _)) = &mut recon.capture {
+                        warp_pair = capture.warp(i, &warp_mat[i], false, 0, _affine, lbs);
+                    }
                 } else {
                     inter_mc_plane_prep_8bpc(
                         recon.bd,
@@ -12526,7 +12543,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                 // Only BACP varies by plane. The actual first weight of
                 // mc_w_avg is stored once on the owning luma leaf.
                 #[cfg(feature = "block-map")]
-                if trace_compound
+                if (trace_compound || (warp_pair && !masked))
                     && let Some((capture, _)) = &mut recon.capture
                     && refp.iter().all(|p| p.data[0].is_some())
                 {
@@ -12728,6 +12745,8 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             let _len = crate::mc_neon::compound_tmp_len(cw, ch);
             let mut tmp = [vec![0i16; _len], vec![0i16; _len]];
             let mut opfl_bacp_chroma = false;
+            #[cfg(feature = "block-map")]
+            let mut warp_pair = trace_warp;
             if is_opfl {
                 opfl_bacp_chroma = rmv_uvpred(
                     recon,
@@ -12751,7 +12770,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             } else {
                 for i in 0..2 {
                     if warp_use[i] {
-                        warp_affine_plane_prep_8bpc(
+                        let _affine = warp_affine_plane_prep_8bpc(
                             bd,
                             &mut tmp[i],
                             cw,
@@ -12767,6 +12786,10 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
                             fi.bh,
                             recon.svc[refs[i] as usize],
                         );
+                        #[cfg(feature = "block-map")]
+                        if warp_pair && let Some((capture, _)) = &mut recon.capture {
+                            warp_pair = capture.warp(i, &warp_mat[i], false, 1, _affine, cbs);
+                        }
                     } else {
                         inter_mc_plane_prep_8bpc(
                             bd,
@@ -12877,7 +12900,7 @@ fn recon_b_inter_compound_unit<BD: crate::pixel::BitDepth>(
             // Both chroma planes took the same unrefined MC branch. A
             // difference mask comes from luma, never the implicit UV mask.
             #[cfg(feature = "block-map")]
-            if (trace_compound || trace_masked)
+            if (trace_compound || trace_masked || (warp_pair && !chroma_bacp))
                 && let Some((capture, _)) = &mut recon.capture
                 && pl == 2
                 && has_luma
@@ -15276,7 +15299,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 && refp.data[0].is_some()
                 && recon.coef_source != CoefSource::Consume
                 && (if warp_block {
-                    capture.warp(&wmp, use_local_warp, 0, y_affine, lbs)
+                    capture.warp(0, &wmp, use_local_warp, 0, y_affine, lbs)
                 } else {
                     motion_mode == MotionMode::Translation as u8
                 })
@@ -15552,7 +15575,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 && refp.data[2].is_some()
                 && recon.coef_source != CoefSource::Consume
                 && (if warp_block {
-                    capture.warp(&c_wmp, use_local_warp, 1, c_affine, cbs)
+                    capture.warp(0, &c_wmp, use_local_warp, 1, c_affine, cbs)
                 } else {
                     motion_mode == MotionMode::Translation as u8
                 })

@@ -121,7 +121,8 @@ struct Storage {
     stride: usize,
     cells: Vec<u32>,
     blocks: Vec<Block>,
-    // Sparse, in leaf order. Translation-only frames need no models.
+    // Sorted by (leaf index << 1) | reference list. A single-source leaf
+    // uses one entry, a compound leaf two, a translation none.
     affine: Vec<(u32, affine::Model)>,
     // Unpadded luma sizes for scaled references. Charged once in FIXED_BYTES.
     scaled_sizes: [[u32; 2]; REFS_PER_FRAME],
@@ -294,7 +295,7 @@ pub(crate) struct Capture(Result<Builder, BlockMapError>);
 struct Builder {
     storage: Storage,
     max_block_bytes: usize,
-    model: Option<affine::Model>,
+    models: [Option<affine::Model>; 2],
     global_warp: [u8; REFS_PER_FRAME],
     sampling: Sampling,
     units: McUnits,
@@ -513,7 +514,7 @@ impl Builder {
                 scaled_sizes,
             },
             max_block_bytes,
-            model: None,
+            models: [None; 2],
             global_warp: fc.gmv_warp_allowed,
             sampling: Sampling {
                 bit_depth: fc.cur_pic.p.bpc as u8,
@@ -545,22 +546,26 @@ impl Builder {
         }
         let index = blocks.len();
         let units = std::mem::take(&mut self.units);
-        let model = self.model.take();
+        let [first, second] = std::mem::take(&mut self.models);
         let mut eligible = block.skip_txfm
             && block.references[0].is_some()
             && block.width.max(block.height) <= SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
         if eligible
             && block.prediction == Prediction::Warp
-            && block.references[1].is_none()
-            && let Some(model) = model
+            && block.references[1].is_some() == second.is_some()
+            && let Some(first) = first
             && ((units.luma[0] != 0 && self.sampling.unfiltered & 1 != 0)
                 || (units.chroma[0] != 0 && self.sampling.unfiltered & 6 != 0))
         {
             let bytes = self
                 .max_block_bytes
                 .saturating_sub(blocks.capacity().max(index + 1) * size_of::<Block>());
-            reserve_next(affine, bytes, cells.len(), 1)?;
-            affine.push((index as u32, model));
+            // GLOBAL_GLOBALMV uses a minimum 8x8 leaf, so the existing
+            // one-entry-per-4x4-cell upper bound still holds.
+            for (list, model) in [Some(first), second].into_iter().flatten().enumerate() {
+                reserve_next(affine, bytes, cells.len(), 1)?;
+                affine.push(((index as u32) << 1 | list as u32, model));
+            }
         } else {
             eligible &= matches!(block.prediction, Prediction::Inter | Prediction::Masked);
         }

@@ -1219,10 +1219,22 @@ pub(crate) fn warp_vertical<BD: BitDepth>(
     stride: usize,
     ib: i32,
 ) -> BD::Pixel {
-    bd.pixel_clip(i32::from(filter_warp_rnd(src, x, f, stride, 7 + ib)))
+    bd.pixel_clip(filter_warp_rnd(src, x, f, stride, 7 + ib))
 }
 
-fn filter_warp_rnd(src: &[i16], x: usize, f: &[i8; 8], stride: usize, sh: i32) -> i16 {
+#[inline]
+pub(crate) fn warp_vertical_prep(
+    src: &[i16],
+    x: usize,
+    f: &[i8; 8],
+    stride: usize,
+    bias: i16,
+) -> i16 {
+    // The uncentred HBD result can exceed i16::MAX.
+    (filter_warp_rnd(src, x, f, stride, 7) - i32::from(bias)) as i16
+}
+
+fn filter_warp_rnd(src: &[i16], x: usize, f: &[i8; 8], stride: usize, sh: i32) -> i32 {
     let v = f[0] as i32 * src[x.wrapping_sub(3 * stride)] as i32
         + f[1] as i32 * src[x.wrapping_sub(2 * stride)] as i32
         + f[2] as i32 * src[x.wrapping_sub(stride)] as i32
@@ -1232,7 +1244,7 @@ fn filter_warp_rnd(src: &[i16], x: usize, f: &[i8; 8], stride: usize, sh: i32) -
         + f[6] as i32 * src[x + 3 * stride] as i32
         + f[7] as i32 * src[x + 4 * stride] as i32
         + ((1 << sh) >> 1);
-    (v >> sh) as i16
+    v >> sh
 }
 
 #[inline]
@@ -1355,7 +1367,7 @@ pub fn warp_affine_8x8t<BD: BitDepth>(
         let mut tmy = my;
         for x in 0..8 {
             let f = warp_filter(tmy);
-            tmp[y * tmp_stride + x] = filter_warp_rnd(&mid, mid_base + x, f, 8, 7) - bias;
+            tmp[y * tmp_stride + x] = warp_vertical_prep(&mid, mid_base + x, f, 8, bias);
             tmy += abcd[2] as i32;
         }
         my += abcd[3] as i32;
@@ -2293,6 +2305,41 @@ mod tests {
         let abcd = [64i16, 0, 0, 64];
         warp_affine_8x8_8bpc(&mut dst, 8, &src, 22, 3 * 22 + 3, &abcd, 0, 0);
         assert!(dst.iter().any(|&v| v > 0));
+    }
+
+    #[test]
+    fn warp_prep_applies_the_high_depth_bias_before_narrowing() {
+        let phase = 31 << 10;
+        let taps = warp_filter(phase);
+        assert_eq!(taps, &[-2, 8, -22, 82, 77, -21, 8, -2]);
+        // At the first output sample put every positive product on
+        // white, then invert the pattern. In 10-bit the upper result is
+        // 32802 before subtracting the bias, beyond i16::MAX.
+        for (depth, expected) in [(10, [24610, -24626]), (12, [24635, -24639])] {
+            for (i, value) in expected.into_iter().enumerate() {
+                let mut src = [0u16; 16 * 16];
+                for y in 0..8 {
+                    for x in 0..8 {
+                        if (taps[y].is_positive() == taps[x].is_positive()) == (i == 0) {
+                            src[y * 16 + x] = (1 << depth) - 1;
+                        }
+                    }
+                }
+                let mut tmp = [0i16; 64];
+                warp_affine_8x8t(
+                    BitDepth16::new(depth),
+                    &mut tmp,
+                    8,
+                    &src,
+                    16,
+                    3 * 16 + 3,
+                    &[64, 0, 0, 64],
+                    phase,
+                    phase,
+                );
+                assert_eq!(tmp[0], value);
+            }
+        }
     }
 
     #[test]

@@ -146,6 +146,7 @@ fn segment_deltas_edge_padding_and_implied_refinement() {
     let refined = next(&mut d);
     let block = refined.at(8, 16).unwrap();
     assert_eq!(refined.compound_at(0, 8, 16), None);
+    assert_eq!(refined.compound_affine_at(0, 8, 16), None);
     assert_eq!(
         (block.inter_mode, block.prediction),
         (Some(18), Prediction::Refined)
@@ -449,6 +450,121 @@ fn global_affine_respects_the_component_dispatch_and_high_bit_depth() {
         let (plan, _) = affine_sample(&map, &reference, &output, (plane, 64, 64), value);
         assert_eq!(plan.reference_extent(), [192; 2]);
         assert_eq!(plan.predict(|_| Some(1024)), None);
+    }
+}
+
+#[test]
+fn compound_warp_keeps_two_actual_kernels_and_one_final_rounding() {
+    let data = include_bytes!("data/global-warp.obu");
+    let mut d = decoder(data, 1, true);
+    let references = [d.get_picture().unwrap(), d.get_picture().unwrap()];
+    let (output, m) = d.get_picture_with_blocks(LIMIT).unwrap();
+    let map = m.unwrap();
+    let prepare = |plane, x, y| {
+        let (leaf, plans) = map.compound_affine_at(plane, x, y).unwrap();
+        assert!(leaf.skip_txfm && leaf.prediction == Prediction::Warp);
+        assert!(map.affine_at(plane, x, y).is_none());
+        assert!(map.compound_at(plane, x, y).is_none());
+        assert_ne!(plans[0].matrix(), plans[1].matrix());
+        [0, 1].map(|i| {
+            let r = leaf.references[i].unwrap();
+            assert_eq!((r.ref_idx, r.slot), (i as u8, i as u8));
+            assert!(r.translation.is_none() && !r.scaled);
+            let p = plans[i];
+            assert_eq!(p.source(), AffineSource::Global);
+            assert_eq!(p.ref_list(), Some(i as u8));
+            assert_eq!(p.predict(|_| unreachable!()), None);
+            assert_eq!(p.prepare(|_| Some(256)), None);
+            assert_eq!(p.prepare(|_| None), None);
+            assert_eq!(
+                matches!(p.kernel(), WarpKernel::Affine8x8 { .. }),
+                plane == 0
+            );
+            let mut calls = 0;
+            let prepared = p
+                .prepare(|t| {
+                    calls += 1;
+                    read_sample(&references[i], plane, t.at.0, t.at.1)
+                })
+                .unwrap();
+            assert_eq!(calls, p.tap_count());
+            assert_eq!(prepared.fractional_bits(), 4);
+            prepared
+        })
+    };
+    // AVM v1.0.0 output and the two MC intermediate buffers in list order.
+    // At Y(40,16) rounding each input separately gives 210 instead of 209.
+    for (pl, x, y, q4, value) in [
+        (0, 0, 8, [2948, 2915], 183),
+        (1, 0, 4, [1908, 1896], 119),
+        (2, 0, 4, [1056, 1083], 67),
+        (0, 40, 16, [3331, 3370], 209),
+        (1, 0, 8, [2184, 2144], 135),
+    ] {
+        let inputs = prepare(pl, x, y);
+        assert_eq!(inputs.map(|p| p.interpolated()), q4);
+        let [a, b] = inputs;
+        let blended = a.combine(b).unwrap();
+        assert_eq!(blended.inputs, [CompoundBlend::EqualAverage; 2]);
+        assert_eq!(blended.value, value);
+        assert_eq!(Some(value), read_sample(&output, pl, x, y));
+        assert_eq!(b.combine(a), None);
+    }
+    assert_eq!(prepare(1, 0, 4)[0].combine(prepare(2, 0, 4)[1]), None);
+    assert_eq!(prepare(1, 0, 4)[0].combine(prepare(1, 0, 8)[1]), None);
+    let (_, [chroma, _]) = map.compound_affine_at(1, 0, 4).unwrap();
+    assert_eq!(
+        chroma.prepare(|t| (!t.weights.contains(&0)).then_some(100)),
+        None,
+        "even a zero-weight read must resolve"
+    );
+    let (_, single) = map.affine_at(0, 24, 80).unwrap();
+    assert_eq!(single.prepare(|_| unreachable!()), None);
+    assert_eq!(map.compound_affine_at(0, 24, 80), None);
+    assert_eq!(map.compound_affine_at(3, 0, 8), None);
+    assert_eq!(map.compound_affine_at(0, 144, 8), None);
+
+    // Budget both sparse entries of a pair, never a half-usable map.
+    let replay = |limit| {
+        let mut d = decoder(data, 1, true);
+        d.get_picture().unwrap();
+        d.get_picture().unwrap();
+        d.get_picture_with_blocks(limit).unwrap()
+    };
+    let cells = 36 * 36 * size_of::<u32>();
+    let leaves = std::mem::size_of_val(map.blocks());
+    let (pic, unavailable) = replay(cells + leaves + 256);
+    same_pixels(&pic, &output);
+    assert_eq!(unavailable, Err(BlockMapError::BudgetExceeded));
+    let (pic, again) = replay(map.retained_bytes());
+    same_pixels(&pic, &output);
+    assert_eq!(again.unwrap(), map);
+}
+
+#[test]
+fn compound_warp_preserves_aliases_and_rejects_residuals() {
+    let mut d = decoder(include_bytes!("data/global-warp-derived-444.obu"), 1, true);
+    let reference = d.get_picture().unwrap();
+    let (pic, map) = d.get_picture_with_blocks(LIMIT).unwrap();
+    let map = map.unwrap();
+    let residual = map.at(0, 0).unwrap();
+    assert_eq!(residual.prediction, Prediction::Warp);
+    assert!(!residual.skip_txfm && residual.references[1].is_some());
+    for (pl, (q4, expected)) in [(7900, 494), (9065, 567), (9737, 609)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(map.compound_affine_at(pl, 0, 0), None);
+        let (leaf, plans) = map.compound_affine_at(pl, 0, 8).unwrap();
+        assert_eq!(leaf.references[0], leaf.references[1]);
+        assert_eq!(plans[0].matrix(), plans[1].matrix());
+        let [a, b] = plans.map(|p| {
+            p.prepare(|t| read_sample(&reference, pl, t.at.0, t.at.1))
+                .unwrap()
+        });
+        assert_eq!([a, b].map(|input| input.interpolated()), [q4; 2]);
+        assert_eq!(a.combine(b).unwrap().value, expected);
+        assert_eq!(Some(expected), read_sample(&pic, pl, 0, 8));
     }
 }
 
