@@ -15,7 +15,7 @@ use std::sync::Arc;
 mod affine;
 mod sample;
 pub use crate::headers::FilterMode;
-pub use affine::{AffinePlan, AffineSource};
+pub use affine::{AffinePlan, AffineSource, WarpKernel};
 pub use sample::{
     CompoundBlend, CompoundSample, PreparedSample, SamplePlan, SampleTap, ScaledGrid,
 };
@@ -552,7 +552,6 @@ impl Builder {
         if eligible
             && block.prediction == Prediction::Warp
             && block.references[1].is_none()
-            && block.references[0].is_some_and(|r| !r.scaled)
             && let Some(model) = model
             && ((units.luma[0] != 0 && self.sampling.unfiltered & 1 != 0)
                 || (units.chroma[0] != 0 && self.sampling.unfiltered & 6 != 0))

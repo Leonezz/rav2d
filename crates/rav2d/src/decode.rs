@@ -10479,6 +10479,15 @@ pub(crate) fn ref_axis_extent(size: i32, sub: i32) -> i32 {
     ((size + 7) & !7) >> sub
 }
 
+#[inline]
+fn warp_project(mat: &[i32; 6], [x, y]: [i32; 2]) -> [i64; 2] {
+    let (x, y) = (i64::from(x), i64::from(y));
+    [
+        i64::from(mat[2]) * x + i64::from(mat[3]) * y + i64::from(mat[0]),
+        i64::from(mat[4]) * x + i64::from(mat[5]) * y + i64::from(mat[1]),
+    ]
+}
+
 /// §7.13.3.19. Project an 8x8 unit centre (in luma coordinates) and
 /// return its component-grid origin and reduced filter phases.
 #[inline]
@@ -10488,11 +10497,8 @@ pub(crate) fn affine_grid(
     [x, y]: [i32; 2],
     [sx, sy]: [i32; 2],
 ) -> ([i32; 2], [i32; 2]) {
-    let project = |a: i32, b: i32, offset: i32, sub: i32| {
-        (i64::from(a) * i64::from(x) + i64::from(b) * i64::from(y) + i64::from(offset)) >> sub
-    };
-    let mvx = project(mat[2], mat[3], mat[0], sx);
-    let mvy = project(mat[4], mat[5], mat[1], sy);
+    let [px, py] = warp_project(mat, [x, y]);
+    let (mvx, mvy) = (px >> sx, py >> sy);
     let dx = (mvx >> 16) as i32 - 4;
     let dy = (mvy >> 16) as i32 - 4;
     let [alpha, beta, gamma, delta] = abcd.map(i32::from);
@@ -10601,139 +10607,81 @@ fn warp_affine_plane_8bpc<BD: crate::pixel::BitDepth>(
     }
 }
 
-/// AV2 §7.13.3.20. A scaled warp uses the extended filter even for a
-/// shear-valid matrix. Each 8x8 window clips its 4x4 predictions to the
-/// area selected by the window's motion vector.
-#[allow(clippy::too_many_arguments)]
-fn scaled_ext_warp<BD: BitDepth>(
-    bd: BD,
-    mut out: ScaledDst<'_, BD::Pixel>,
-    src: &[BD::Pixel],
-    stride: usize,
-    reference: [i32; 2],
-    origin: [i32; 2],
-    block: [i32; 2],
-    frame: [i32; 2],
-    sub: [i32; 2],
-    mat: &[i32; 6],
-    svc: [ScalableMotionParams; 2],
-) {
-    const MV_BORDER: i32 = 128;
-    const MV_LIMIT: i64 = (1 << 16) - 1;
-    // Four samples at a step of at most two, plus the padded filter.
-    const EDGE: usize = 3 * 2 + 8;
-    let mut edge = [BD::Pixel::default(); EDGE * EDGE];
-    let project = |x: i32, y: i32| {
-        let x = i64::from(origin[0] + (x << sub[0]));
-        let y = i64::from(origin[1] + (y << sub[1]));
-        [
-            i64::from(mat[2]) * x + i64::from(mat[3]) * y + i64::from(mat[0]),
-            i64::from(mat[4]) * x + i64::from(mat[5]) * y + i64::from(mat[1]),
-        ]
-    };
-    let [sw, sh] = block.map(|v| v.min(8));
-    let [dx, dy] = svc.map(|s| s.step);
-    for y in (0..block[1]).step_by(8) {
-        for x in (0..block[0]).step_by(8) {
-            let center = project(x + sw / 2, y + sh / 2);
-            let bounds = |axis: usize, offset: i32, span: i32| {
-                let ss = sub[axis];
-                let base = origin[axis];
-                let coord = base + ((offset + span / 2) << ss);
+/// AV2 §7.13.3.20. The unpadded dimensions determine the scaling steps.
+/// Bounding boxes clamp to the padded picture and the actual MC chunk.
+pub(crate) struct ExtendedWarp<'a> {
+    pub(crate) reference: [i32; 2],
+    pub(crate) origin: [i32; 2],
+    pub(crate) block: [i32; 2],
+    pub(crate) frame: [i32; 2],
+    pub(crate) sub: [i32; 2],
+    pub(crate) mat: &'a [i32; 6],
+    pub(crate) svc: [ScalableMotionParams; 2],
+}
+
+impl ExtendedWarp<'_> {
+    fn project(&self, local: [i32; 2]) -> [i64; 2] {
+        warp_project(
+            self.mat,
+            std::array::from_fn(|i| self.origin[i] + (local[i] << self.sub[i])),
+        )
+    }
+
+    /// Half-open component sample bounds for an 8x8 window (4 on a
+    /// narrow axis). The window centre and each 4x4 centre differ.
+    pub(crate) fn bounds(&self, window: [i32; 2]) -> [[i32; 2]; 2] {
+        const MV_BORDER: i32 = 128;
+        const MV_LIMIT: i64 = (1 << 16) - 1;
+        let span = self.block.map(|v| v.min(8));
+        let local = std::array::from_fn(|i| window[i] + span[i] / 2);
+        let center = self.project(local);
+        std::array::from_fn(|i| {
+            let ss = self.sub[i];
+            let base = self.origin[i];
+            let svc = self.svc[i];
+            let (first, last) = if svc.scale != 0 {
+                let coord = base + (local[i] << ss);
                 // get_sub_block_warp_mv(..., rnd = 0), in eighth-pixels.
-                let delta = (center[axis] - (i64::from(coord) << 16)) >> 13;
+                let delta = (center[i] - (i64::from(coord) << 16)) >> 13;
                 let mv = iclip(
                     delta.clamp(-MV_LIMIT, MV_LIMIT) as i32,
-                    -(base + (block[axis] << ss)) * 8 - MV_BORDER,
-                    (frame[axis] - base) * 8 + MV_BORDER,
+                    -(base + (self.block[i] << ss)) * 8 - MV_BORDER,
+                    (self.frame[i] - base) * 8 + MV_BORDER,
                 );
-                let orig = (((base >> ss) + offset) << 4) + ((2 * mv) >> ss);
-                let start = scaled_position(orig, svc[axis].scale);
-                let last = start + svc[axis].step * (span - 1);
-                let end = reference[axis] - 1;
-                (
-                    iclip((start >> 10) - 3, 0, end),
-                    iclip((last >> 10) + 4, 0, end),
-                )
+                let start = scaled_start((base >> ss) + window[i], mv, ss, svc.scale);
+                (start >> 10, (start + svc.step * (span[i] - 1)) >> 10)
+            } else {
+                let first = (center[i] >> (16 + ss)) as i32 - span[i] / 2;
+                (first, first + span[i] - 1)
             };
-            let (left, right) = bounds(0, x, sw);
-            let (top, bottom) = bounds(1, y, sh);
-            for yy in (y..y + sh).step_by(4) {
-                for xx in (x..x + sw).step_by(4) {
-                    let dst = project(xx + 2, yy + 2);
-                    let position = |axis: usize| {
-                        let q16 = (dst[axis] >> sub[axis]) - (2 << 16);
-                        let scaled = q16 * i64::from(svc[axis].scale);
-                        let val = (scaled + (1 << 13) - i64::from(scaled < 0)) >> 14;
-                        // The steps are multiples of 64 in Q16, so one bias
-                        // rounds every sample to its nearest 1/64 phase.
-                        ((val + (1 << 9)) >> 6) as i32
-                    };
-                    let px = position(0);
-                    let py = position(1);
-                    let mx = px & 0x3ff;
-                    let my = py & 0x3ff;
-                    crate::mc::emu_edge(
-                        (((mx + 3 * dx) >> 10) + 8) as usize,
-                        (((my + 3 * dy) >> 10) + 8) as usize,
-                        (right - left + 1) as usize,
-                        (bottom - top + 1) as usize,
-                        ((px >> 10) - 3 - left) as isize,
-                        ((py >> 10) - 3 - top) as isize,
-                        &mut edge,
-                        EDGE,
-                        &src[top as usize * stride + left as usize..],
-                        stride,
-                    );
-                    const START: usize = 3 * EDGE + 3;
-                    match &mut out {
-                        ScaledDst::Put(p, s) => crate::mc::put_8tap_scaled(
-                            bd,
-                            &mut p[yy as usize * *s + xx as usize..],
-                            *s,
-                            &edge,
-                            START,
-                            EDGE as isize,
-                            4,
-                            4,
-                            mx,
-                            my,
-                            dx,
-                            dy,
-                            crate::mc::EXT_WARP,
-                        ),
-                        ScaledDst::Prep(p, s) => crate::mc::prep_8tap_scaled(
-                            bd,
-                            &mut p[yy as usize * *s + xx as usize..],
-                            *s,
-                            &edge,
-                            START,
-                            EDGE as isize,
-                            4,
-                            4,
-                            mx,
-                            my,
-                            dx,
-                            dy,
-                            crate::mc::EXT_WARP,
-                        ),
-                    }
-                }
-            }
-        }
+            let end = self.reference[i] - 1;
+            [iclip(first - 3, 0, end), iclip(last + 4, 0, end) + 1]
+        })
+    }
+
+    /// Start of a 4x4 unit in Q10. The step is an integer in Q10, so
+    /// one bias selects the nearest 1/64 phase for every output sample.
+    pub(crate) fn start(&self, unit: [i32; 2]) -> [i32; 2] {
+        let dst = self.project(unit.map(|v| v + 2));
+        std::array::from_fn(|i| {
+            let q16 = (dst[i] >> self.sub[i]) - (2 << 16);
+            let val = if self.svc[i].scale != 0 {
+                let scaled = q16 * i64::from(self.svc[i].scale);
+                (scaled + (1 << 13) - i64::from(scaled < 0)) >> 14
+            } else {
+                q16
+            };
+            ((val + (1 << 9)) >> 6) as i32
+        })
     }
 }
 
-/// Non-affine / small-block warp MC (dav2d `ext_warp`, recon_tmpl.c:1720). Used
-/// for warp blocks where the 8x8 affine kernel does not apply: non-affine warp
-/// types, or after subsampling a block becomes < 8 in either dimension (e.g.
-/// chroma of an 8x8 luma block in 4:2:0). Walks `sw`x`sh` windows, then 4x4
-/// tiles within, with the per-tile `+0x200` rounding and 6-bit mx/my subpel.
+/// Extended 4x4 filter for scaled references, small components and
+/// matrices outside the shear limits. Both destinations use the same grid.
 #[allow(clippy::too_many_arguments)]
-fn ext_warp_plane_8bpc<BD: crate::pixel::BitDepth>(
+fn ext_warp_plane<BD: BitDepth>(
     bd: BD,
-    dst: &mut [BD::Pixel],
-    dst_stride: usize,
+    mut out: ScaledDst<'_, BD::Pixel>,
     ref_pic: &crate::picture::Picture,
     pl: usize,
     bx: i32,
@@ -10766,120 +10714,132 @@ fn ext_warp_plane_8bpc<BD: crate::pixel::BitDepth>(
 
     let blk_w = b_dim[0] as i32 * h_mul;
     let blk_h = b_dim[1] as i32 * v_mul;
-    if svc[0].scale != 0 {
-        return scaled_ext_warp(
-            bd,
-            ScaledDst::Put(dst, dst_stride),
-            ref_data,
-            ref_stride,
-            [w, h],
-            [bx * 4, by * 4],
-            [blk_w, blk_h],
-            [frame_bw * 4, frame_bh * 4],
-            [plss_hor, plss_ver],
-            mat,
-            svc,
-        );
-    }
-    let sw = imin(blk_w, 8);
-    let hsw = sw >> 1;
-    let sh = imin(blk_h, 8);
-    let hsh = sh >> 1;
 
-    let mut emu = [BD::Pixel::default(); 32 * 32];
-    let mut y = 0;
-    while y < blk_h {
-        let src_y = by * 4 + ((y + hsh) << plss_ver);
-        let mat3_y = mat[3] as i64 * src_y as i64 + mat[0] as i64;
-        let mat5_y = mat[5] as i64 * src_y as i64 + mat[1] as i64;
-        let mut x = 0;
-        while x < blk_w {
-            let src_x = bx * 4 + ((x + hsw) << plss_hor);
-            let mvx = (mat[2] as i64 * src_x as i64 + mat3_y) >> plss_hor;
-            let mvy = (mat[4] as i64 * src_x as i64 + mat5_y) >> plss_ver;
-            let left_window = (mvx >> 16) as i32 - hsw - 3;
-            let top_window = (mvy >> 16) as i32 - hsh - 3;
-            let left = iclip(left_window, 0, w - 1);
-            let right = iclip(left_window + sw + 7, 1, w);
-            let top = iclip(top_window, 0, h - 1);
-            let bottom = iclip(top_window + sh + 7, 1, h);
-
-            let mut yy = y;
-            while yy < y + sh {
-                let src_y2 = by * 4 + ((yy + 2) << plss_ver);
-                let mat3_y2 = mat[3] as i64 * src_y2 as i64 + mat[0] as i64;
-                let mat5_y2 = mat[5] as i64 * src_y2 as i64 + mat[1] as i64;
-                let mut xx = x;
-                while xx < x + sw {
-                    let src_x2 = bx * 4 + ((xx + 2) << plss_hor);
-                    let mvx2 = ((mat[2] as i64 * src_x2 as i64 + mat3_y2) >> plss_hor) + 0x200;
-                    let mvy2 = ((mat[4] as i64 * src_x2 as i64 + mat5_y2) >> plss_ver) + 0x200;
-
-                    let dx = (mvx2 >> 16) as i32 - 2;
-                    let mx = ((mvx2 >> 10) & 63) as i32;
-                    let dy = (mvy2 >> 16) as i32 - 2;
-                    let my = ((mvy2 >> 10) & 63) as i32;
-
-                    let (src, src_off, src_stride): (&[BD::Pixel], usize, usize) = if dx - 3 < left
-                        || dx + 4 + 4 > right
-                        || dy - 3 < top
-                        || dy + 4 + 4 > bottom
+    use crate::mc::{self, EXT_WARP};
+    let warp = ExtendedWarp {
+        reference: [w, h],
+        origin: [bx * 4, by * 4],
+        block: [blk_w, blk_h],
+        frame: [frame_bw * 4, frame_bh * 4],
+        sub: [plss_hor, plss_ver],
+        mat,
+        svc,
+    };
+    let [sw, sh] = warp.block.map(|v| v.min(8));
+    let scaled = svc[0].scale != 0;
+    let [dx, dy] = if scaled {
+        svc.map(|s| s.step)
+    } else {
+        [1024; 2]
+    };
+    // Four samples at a step of at most two, plus the padded filter.
+    const EDGE: usize = 3 * 2 + 8;
+    let mut edge = [BD::Pixel::default(); EDGE * EDGE];
+    for y in (0..blk_h).step_by(8) {
+        for x in (0..blk_w).step_by(8) {
+            let [[left, right], [top, bottom]] = warp.bounds([x, y]);
+            for yy in (y..y + sh).step_by(4) {
+                for xx in (x..x + sw).step_by(4) {
+                    let [px, py] = warp.start([xx, yy]);
+                    let (ix, iy) = (px >> 10, py >> 10);
+                    let (mx, my) = (px & 1023, py & 1023);
+                    let (src, off, stride) = if scaled
+                        || ix - 3 < left
+                        || ix + 8 > right
+                        || iy - 3 < top
+                        || iy + 8 > bottom
                     {
-                        let region_off = left as usize + top as usize * ref_stride;
-                        crate::mc::emu_edge::<BD::Pixel>(
-                            11,
-                            11,
+                        mc::emu_edge(
+                            (((mx + 3 * dx) >> 10) + 8) as usize,
+                            (((my + 3 * dy) >> 10) + 8) as usize,
                             (right - left) as usize,
                             (bottom - top) as usize,
-                            (dx - 3 - left) as isize,
-                            (dy - 3 - top) as isize,
-                            &mut emu,
-                            32,
-                            &ref_data[region_off..],
+                            (ix - 3 - left) as isize,
+                            (iy - 3 - top) as isize,
+                            &mut edge,
+                            EDGE,
+                            &ref_data[top as usize * ref_stride + left as usize..],
                             ref_stride,
                         );
-                        (&emu[..], 32 * 3 + 3, 32)
+                        (&edge[..], 3 * EDGE + 3, EDGE)
                     } else {
-                        (ref_data, ref_stride * dy as usize + dx as usize, ref_stride)
+                        (ref_data, iy as usize * ref_stride + ix as usize, ref_stride)
                     };
-
-                    let dst_sub = (yy as usize) * dst_stride + xx as usize;
-                    if BD::BPC == 8 {
-                        // SAFETY: BPC==8 => BD::Pixel == u8.
-                        let dst8: &mut [u8] = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                dst[dst_sub..].as_mut_ptr() as *mut u8,
-                                dst.len() - dst_sub,
-                            )
-                        };
-                        let src8: &[u8] = unsafe {
-                            std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len())
-                        };
-                        crate::mc_neon::put_8tap_8bpc(
-                            dst8, dst_stride, src8, src_off, src_stride, 4, 4, mx, my, -1,
-                        );
-                    } else {
-                        crate::mc::put_8tap(
-                            bd,
-                            &mut dst[dst_sub..],
-                            dst_stride,
-                            src,
-                            src_off,
-                            src_stride,
-                            4,
-                            4,
-                            mx,
-                            my,
-                            -1,
-                        );
+                    // The NEON dispatch always delegates EXT_WARP to these
+                    // scalar filters (the assembly kernels use another table).
+                    match &mut out {
+                        ScaledDst::Put(p, s) => {
+                            let dst = &mut p[yy as usize * *s + xx as usize..];
+                            if scaled {
+                                mc::put_8tap_scaled(
+                                    bd,
+                                    dst,
+                                    *s,
+                                    src,
+                                    off,
+                                    stride as isize,
+                                    4,
+                                    4,
+                                    mx,
+                                    my,
+                                    dx,
+                                    dy,
+                                    EXT_WARP,
+                                );
+                            } else {
+                                mc::put_8tap(
+                                    bd,
+                                    dst,
+                                    *s,
+                                    src,
+                                    off,
+                                    stride,
+                                    4,
+                                    4,
+                                    mx >> 4,
+                                    my >> 4,
+                                    EXT_WARP,
+                                );
+                            }
+                        }
+                        ScaledDst::Prep(p, s) => {
+                            let dst = &mut p[yy as usize * *s + xx as usize..];
+                            if scaled {
+                                mc::prep_8tap_scaled(
+                                    bd,
+                                    dst,
+                                    *s,
+                                    src,
+                                    off,
+                                    stride as isize,
+                                    4,
+                                    4,
+                                    mx,
+                                    my,
+                                    dx,
+                                    dy,
+                                    EXT_WARP,
+                                );
+                            } else {
+                                mc::prep_8tap(
+                                    bd,
+                                    dst,
+                                    *s,
+                                    src,
+                                    off,
+                                    stride,
+                                    4,
+                                    4,
+                                    mx >> 4,
+                                    my >> 4,
+                                    EXT_WARP,
+                                );
+                            }
+                        }
                     }
-                    xx += 4;
                 }
-                yy += 4;
             }
-            x += sw;
         }
-        y += sh;
     }
 }
 
@@ -10914,9 +10874,20 @@ fn warp_affine_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
         || wmp.affine == 0
         || imin(b_dim[0] as i32 * h_mul, b_dim[1] as i32 * v_mul) < 8
     {
-        ext_warp_plane_prep_8bpc::<BD>(
-            bd, tmp, tmp_stride, ref_pic, pl, bx, by, b_dim, wmp, ss_hor, ss_ver, frame_bw,
-            frame_bh, svc,
+        ext_warp_plane(
+            bd,
+            ScaledDst::Prep(tmp, tmp_stride),
+            ref_pic,
+            pl,
+            bx,
+            by,
+            b_dim,
+            wmp,
+            ss_hor,
+            ss_ver,
+            frame_bw,
+            frame_bh,
+            svc,
         );
         return;
     }
@@ -10998,167 +10969,6 @@ fn warp_affine_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
             x += 8;
         }
         y += 8;
-    }
-}
-
-/// i16-prep variant of `ext_warp_plane_8bpc` (dav2d `ext_warp`'s `dst16` branch,
-/// recon_tmpl.c:1788-1791). Same window/tile walk; the per-4x4 tile uses the
-/// 8-tap prep (i16) kernel (`ext_warp4x4t` = `prep_8tap(..., -1)`) instead of
-/// the u8 `put_8tap`.
-#[allow(clippy::too_many_arguments)]
-fn ext_warp_plane_prep_8bpc<BD: crate::pixel::BitDepth>(
-    bd: BD,
-    tmp: &mut [i16],
-    tmp_stride: usize,
-    ref_pic: &crate::picture::Picture,
-    pl: usize,
-    bx: i32,
-    by: i32,
-    b_dim: &[u8],
-    wmp: &crate::headers::WarpedMotionParams,
-    ss_hor: i32,
-    ss_ver: i32,
-    frame_bw: i32,
-    frame_bh: i32,
-    svc: [ScalableMotionParams; 2],
-) {
-    let plss_ver = if pl != 0 { ss_ver } else { 0 };
-    let plss_hor = if pl != 0 { ss_hor } else { 0 };
-    let h_mul = 4 >> plss_hor;
-    let v_mul = 4 >> plss_ver;
-    let mat = &wmp.matrix;
-    let (w, h) = ref_plane_extent(ref_pic, plss_hor, plss_ver);
-    let ref_stride =
-        ref_pic.stride[(pl != 0) as usize].unsigned_abs() / std::mem::size_of::<BD::Pixel>();
-    let ref_data: &[BD::Pixel] = match ref_pic.data[pl] {
-        Some(p) => unsafe {
-            std::slice::from_raw_parts(
-                p.as_ptr() as *const BD::Pixel,
-                ref_stride * ref_plane_rows(ref_pic, pl),
-            )
-        },
-        None => return,
-    };
-
-    let blk_w = b_dim[0] as i32 * h_mul;
-    let blk_h = b_dim[1] as i32 * v_mul;
-    if svc[0].scale != 0 {
-        return scaled_ext_warp(
-            bd,
-            ScaledDst::Prep(tmp, tmp_stride),
-            ref_data,
-            ref_stride,
-            [w, h],
-            [bx * 4, by * 4],
-            [blk_w, blk_h],
-            [frame_bw * 4, frame_bh * 4],
-            [plss_hor, plss_ver],
-            mat,
-            svc,
-        );
-    }
-    let sw = imin(blk_w, 8);
-    let hsw = sw >> 1;
-    let sh = imin(blk_h, 8);
-    let hsh = sh >> 1;
-
-    let mut emu = [BD::Pixel::default(); 32 * 32];
-    let mut y = 0;
-    while y < blk_h {
-        let src_y = by * 4 + ((y + hsh) << plss_ver);
-        let mat3_y = mat[3] as i64 * src_y as i64 + mat[0] as i64;
-        let mat5_y = mat[5] as i64 * src_y as i64 + mat[1] as i64;
-        let mut x = 0;
-        while x < blk_w {
-            let src_x = bx * 4 + ((x + hsw) << plss_hor);
-            let mvx = (mat[2] as i64 * src_x as i64 + mat3_y) >> plss_hor;
-            let mvy = (mat[4] as i64 * src_x as i64 + mat5_y) >> plss_ver;
-            let left_window = (mvx >> 16) as i32 - hsw - 3;
-            let top_window = (mvy >> 16) as i32 - hsh - 3;
-            let left = iclip(left_window, 0, w - 1);
-            let right = iclip(left_window + sw + 7, 1, w);
-            let top = iclip(top_window, 0, h - 1);
-            let bottom = iclip(top_window + sh + 7, 1, h);
-
-            let mut yy = y;
-            while yy < y + sh {
-                let src_y2 = by * 4 + ((yy + 2) << plss_ver);
-                let mat3_y2 = mat[3] as i64 * src_y2 as i64 + mat[0] as i64;
-                let mat5_y2 = mat[5] as i64 * src_y2 as i64 + mat[1] as i64;
-                let mut xx = x;
-                while xx < x + sw {
-                    let src_x2 = bx * 4 + ((xx + 2) << plss_hor);
-                    let mvx2 = ((mat[2] as i64 * src_x2 as i64 + mat3_y2) >> plss_hor) + 0x200;
-                    let mvy2 = ((mat[4] as i64 * src_x2 as i64 + mat5_y2) >> plss_ver) + 0x200;
-
-                    let dx = (mvx2 >> 16) as i32 - 2;
-                    let mx = ((mvx2 >> 10) & 63) as i32;
-                    let dy = (mvy2 >> 16) as i32 - 2;
-                    let my = ((mvy2 >> 10) & 63) as i32;
-
-                    let (src, src_off, src_stride): (&[BD::Pixel], usize, usize) = if dx - 3 < left
-                        || dx + 4 + 4 > right
-                        || dy - 3 < top
-                        || dy + 4 + 4 > bottom
-                    {
-                        let region_off = left as usize + top as usize * ref_stride;
-                        crate::mc::emu_edge::<BD::Pixel>(
-                            11,
-                            11,
-                            (right - left) as usize,
-                            (bottom - top) as usize,
-                            (dx - 3 - left) as isize,
-                            (dy - 3 - top) as isize,
-                            &mut emu,
-                            32,
-                            &ref_data[region_off..],
-                            ref_stride,
-                        );
-                        (&emu[..], 32 * 3 + 3, 32)
-                    } else {
-                        (ref_data, ref_stride * dy as usize + dx as usize, ref_stride)
-                    };
-
-                    let dst_sub = (yy as usize) * tmp_stride + xx as usize;
-                    if BD::BPC == 8 {
-                        // SAFETY: BPC==8 => BD::Pixel == u8.
-                        let src8: &[u8] = unsafe {
-                            std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len())
-                        };
-                        crate::mc_neon::prep_8tap_8bpc(
-                            &mut tmp[dst_sub..],
-                            tmp_stride,
-                            src8,
-                            src_off,
-                            src_stride,
-                            4,
-                            4,
-                            mx,
-                            my,
-                            -1,
-                        );
-                    } else {
-                        crate::mc::prep_8tap(
-                            bd,
-                            &mut tmp[dst_sub..],
-                            tmp_stride,
-                            src,
-                            src_off,
-                            src_stride,
-                            4,
-                            4,
-                            mx,
-                            my,
-                            -1,
-                        );
-                    }
-                    xx += 4;
-                }
-                yy += 4;
-            }
-            x += sw;
-        }
-        y += sh;
     }
 }
 
@@ -15383,10 +15193,9 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                     ss_ver,
                 );
             } else {
-                ext_warp_plane_8bpc(
+                ext_warp_plane(
                     bd,
-                    &mut recon.dst_y[dst_off..],
-                    y_stride,
+                    ScaledDst::Put(&mut recon.dst_y[dst_off..], y_stride),
                     &refp,
                     0,
                     bx,
@@ -15467,7 +15276,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 && refp.data[0].is_some()
                 && recon.coef_source != CoefSource::Consume
                 && (if warp_block {
-                    y_affine && capture.affine(&wmp, use_local_warp)
+                    capture.warp(&wmp, use_local_warp, 0, y_affine, lbs)
                 } else {
                     motion_mode == MotionMode::Translation as u8
                 })
@@ -15637,10 +15446,9 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                         bd, dst, uv_stride, &refp, pl, cbx, cby, cb_dim, &c_wmp, ss_hor, ss_ver,
                     );
                 } else {
-                    ext_warp_plane_8bpc(
+                    ext_warp_plane(
                         bd,
-                        dst,
-                        uv_stride,
+                        ScaledDst::Put(dst, uv_stride),
                         &refp,
                         pl,
                         cbx,
@@ -15744,7 +15552,7 @@ fn recon_b_inter<BD: crate::pixel::BitDepth>(
                 && refp.data[2].is_some()
                 && recon.coef_source != CoefSource::Consume
                 && (if warp_block {
-                    c_affine && capture.affine(&c_wmp, use_local_warp)
+                    capture.warp(&c_wmp, use_local_warp, 1, c_affine, cbs)
                 } else {
                     motion_mode == MotionMode::Translation as u8
                 })

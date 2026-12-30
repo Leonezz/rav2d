@@ -16,7 +16,7 @@ pub struct SampleTap {
     /// Signed horizontal and vertical coefficients. Each axis sums to 64
     /// for translation and 128 for affine prediction.
     /// A zero in either axis means the value does not affect the result.
-    pub weights: [i8; 2],
+    pub weights: [i16; 2],
 }
 
 /// Edge extension is applied independently of the selected filter.
@@ -25,12 +25,15 @@ pub struct SampleTap {
 pub(super) fn load_tap<BD: BitDepth>(
     bd: BD,
     read: &mut impl FnMut(SampleTap) -> Option<u16>,
-    extent: [u32; 2],
+    bounds: [[u32; 2]; 2],
     [x, y]: [i32; 2],
-    weights: [i8; 2],
+    weights: [i16; 2],
 ) -> Option<BD::Pixel> {
-    let u = emulated_axis(x, extent[0] as usize) as u32;
-    let v = emulated_axis(y, extent[1] as usize) as u32;
+    let clip = |pos: i32, [lo, hi]: [u32; 2]| {
+        lo + emulated_axis(pos - lo as i32, (hi - lo) as usize) as u32
+    };
+    let u = clip(x, bounds[0]);
+    let v = clip(y, bounds[1]);
     let value = read(SampleTap {
         at: (u, v),
         extended_from: ((u as i32, v as i32) != (x, y)).then_some((x, y)),
@@ -374,20 +377,20 @@ impl SamplePlan {
 
     fn axis(&self, i: usize) -> Axis {
         if let Some(f) = self.taps[i] {
-            Axis::Eight(f)
+            Axis::Eight(f.map(i16::from))
         } else if self.phase[i] != 0
             || self.scaled.is_some() && self.filter == Some(FilterMode::Bilinear)
         {
             // Apply the decoder's bilinear primitive to two impulses,
             // normalizing its 4-bit coefficients to the 8-tap scale.
             let m = i32::from(self.phase[i]);
-            Axis::Two([mc::bilin(4, 0, m) as i8, mc::bilin(0, 4, m) as i8])
+            Axis::Two([mc::bilin(4, 0, m) as i16, mc::bilin(0, 4, m) as i16])
         } else if self.scaled.is_some() && i == 1 {
             // The scaled ring always fills eight rows, even when the
             // output selects only row 3. Horizontal phase zero reads one.
             Axis::Eight([0, 0, 0, 64, 0, 0, 0, 0])
         } else {
-            Axis::One
+            Axis::One(64)
         }
     }
 
@@ -420,22 +423,15 @@ impl SamplePlan {
     fn load<BD: BitDepth>(
         &self,
         bd: BD,
-        mut read: impl FnMut(SampleTap) -> Option<u16>,
+        read: impl FnMut(SampleTap) -> Option<u16>,
     ) -> Option<([BD::Pixel; 64], usize, usize)> {
-        let horizontal = self.axis(0);
-        let vertical = self.axis(1);
-        let mut src = [BD::Pixel::default(); 64];
-        let mut inputs = src.iter_mut();
-        for (j, &wy) in vertical.weights().iter().enumerate() {
-            let y = self.origin[1] + j as i32 - vertical.before();
-            for (i, &wx) in horizontal.weights().iter().enumerate() {
-                let x = self.origin[0] + i as i32 - horizontal.before();
-                *inputs.next()? = load_tap(bd, &mut read, self.extent, [x, y], [wx, wy])?;
-            }
-        }
-        let stride = horizontal.len();
-        let off = horizontal.before() as usize + stride * vertical.before() as usize;
-        Some((src, off, stride))
+        load_inputs(
+            bd,
+            read,
+            self.extent.map(|v| [0, v]),
+            self.origin,
+            [self.axis(0), self.axis(1)],
+        )
     }
 
     fn predict_with<BD: BitDepth>(
@@ -745,22 +741,43 @@ impl PreparedSample {
     }
 }
 
-enum Axis {
-    One,
-    Two([i8; 2]),
-    Eight([i8; 8]),
+pub(super) fn load_inputs<BD: BitDepth>(
+    bd: BD,
+    mut read: impl FnMut(SampleTap) -> Option<u16>,
+    bounds: [[u32; 2]; 2],
+    origin: [i32; 2],
+    [horizontal, vertical]: [Axis; 2],
+) -> Option<([BD::Pixel; 64], usize, usize)> {
+    let mut src = [BD::Pixel::default(); 64];
+    let mut inputs = src.iter_mut();
+    for (j, &wy) in vertical.weights().iter().enumerate() {
+        let y = origin[1] + j as i32 - vertical.before();
+        for (i, &wx) in horizontal.weights().iter().enumerate() {
+            let x = origin[0] + i as i32 - horizontal.before();
+            *inputs.next()? = load_tap(bd, &mut read, bounds, [x, y], [wx, wy])?;
+        }
+    }
+    let stride = horizontal.len();
+    let off = horizontal.before() as usize + stride * vertical.before() as usize;
+    Some((src, off, stride))
+}
+
+pub(super) enum Axis {
+    One(i16),
+    Two([i16; 2]),
+    Eight([i16; 8]),
 }
 
 impl Axis {
-    fn weights(&self) -> &[i8] {
+    fn weights(&self) -> &[i16] {
         match self {
-            Self::One => &[64],
+            Self::One(value) => std::slice::from_ref(value),
             Self::Two(pair) => pair,
             Self::Eight(taps) => taps,
         }
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.weights().len()
     }
 
